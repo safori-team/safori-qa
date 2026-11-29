@@ -25,6 +25,7 @@ jobs:
       AWS_REGION: ap-northeast-2
       QA_BUCKET: ${{ secrets.QA_BUCKET }}
       QA_ACCOUNTS: ${{ secrets.QA_ACCOUNTS }}
+      QA_ACCOUNTS_EXTRA: ${{ secrets.QA_ACCOUNTS_EXTRA }}
       APK_VERSION: ${{ github.event.client_payload.apk_version || 'latest' }}
       GH_TOKEN: ${{ github.token }}
     steps:

@@ -5,8 +5,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { APP_IDS, checkYaml, parseSteps, toYaml } from '../shared/steps.js';
 import { SCENARIOS, runsKey, getJson, putBytes, updateJson } from '../shared/store.js';
 
-const { QA_ACCOUNTS, APK_VERSION = 'latest' } = process.env;
-const accounts = JSON.parse(QA_ACCOUNTS ?? '{}');
+const { QA_ACCOUNTS, QA_ACCOUNTS_EXTRA, APK_VERSION = 'latest' } = process.env;
+// QA_ACCOUNTS_EXTRA 는 나중에 더한 역할의 계정이다. Secret 은 다시 읽을 수 없어, 기존 값을 몰라도 역할을 더할 수 있게 따로 받는다
+const accounts = { ...JSON.parse(QA_ACCOUNTS || '{}'), ...JSON.parse(QA_ACCOUNTS_EXTRA || '{}') };
 const GEN = 'maestro/.generated', OUT = '.out';
 const RUN_HISTORY = 50;
 
