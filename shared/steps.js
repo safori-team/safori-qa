@@ -1,7 +1,8 @@
 // 한글 단계 → Maestro YAML. 콘솔(브라우저)·Lambda·러너가 같은 파일을 쓴다.
-export const ROLES = ['어르신', '보호자', '관리자'];
-// 어르신은 사포리 앱, 나머지는 사포리 관리자 앱을 쓴다 (alpha 를 보는 dev 빌드)
-export const APP_IDS = { 어르신: 'com.safori.app.dev', 보호자: 'com.safori.care.dev', 관리자: 'com.safori.care.dev' };
+export const ROLES = ['어르신', '보호자', '관리자', '기관관리자'];
+// 어르신은 사포리 앱, 나머지는 사포리 관리자 앱을 쓴다 (alpha 를 보는 dev 빌드).
+// 관리자는 담당자(CARE_WORKER) 계정이고, 기관관리자가 기관 관리자(ORG_ADMIN) 계정이다
+export const APP_IDS = { 어르신: 'com.safori.app.dev', 보호자: 'com.safori.care.dev', 관리자: 'com.safori.care.dev', 기관관리자: 'com.safori.care.dev' };
 
 export function parseSteps(text) {
   const steps = [], errors = [];
