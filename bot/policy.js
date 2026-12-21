@@ -72,7 +72,7 @@ export function intent(text) {
     );
   let provider = null;
   if (/claude|클로드/i.test(direct)) provider = 'claude';
-  else if (/open\s*ai|오픈에이아이|챗지피티|gpt/i.test(direct)) provider = 'openai';
+  else if (/open\s*ai|오픈에이아이|챗지피티|gpt|코덱스|codex/i.test(direct)) provider = 'openai';
   return { write, publish, provider };
 }
 

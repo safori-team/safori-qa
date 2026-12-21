@@ -159,6 +159,8 @@ export function createTasks({ store, discord, models, work, repo, autoFix = fals
         store.record(thread, { event: event.id, action: 'handoff' });
       }
       const detail = {
+        'codex login': '봇을 실행하는 계정에서 codex login으로 ChatGPT에 로그인해 주세요.',
+        'codex execution': '로컬 Codex CLI 실행에 실패했습니다. 설치와 구독 한도를 확인해 주세요.',
         provider: '요청한 실행 모델이 설정되지 않았습니다.',
         'changed head': 'PR에 다른 커밋이 있거나 봇의 Draft PR이 아닙니다.',
         'changed base': '기준 브랜치가 변경되었습니다.',
