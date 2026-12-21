@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { once } from 'node:events';
+import { createAlerts, evidence } from '../alerts.js';
+import { openStore } from '../store.js';
+
+function fixture(t) {
+  const store = openStore(':memory:');
+  const calls = [];
+  const env = {
+    ALERT_ENV: 'dev',
+    ALERT_ENVIRONMENTS: 'dev',
+    ALERT_ROUTES: '{"GET /stats":"weekly"}',
+    SENTRY_SECRET: 'example',
+    GRAFANA_SECRET: 'example',
+  };
+  const discord = {
+    alert: async (title) => {
+      calls.push(['thread', title]);
+      return 'thread-id';
+    },
+    send: async (id, text) => calls.push(['reply', text]),
+    page: async (text) => calls.push(['page', text]),
+  };
+  const alerts = createAlerts({
+    env,
+    store,
+    discord,
+    tasks: { receive: async (e) => calls.push(['request', e]) },
+  });
+  t.after(() => {
+    alerts.server.close();
+    store.close();
+  });
+  return { ...alerts, store, calls, env };
+}
+
+test('동시 수신과 재전송은 한 스레드로 묶고 P1 호출은 모델에 의존하지 않는다', async (t) => {
+  const { receive, calls, store } = fixture(t);
+  const event = { source: 'grafana', route: 'weekly', level: 'P1', id: 'one' };
+  await Promise.all([...Array(10)].map((_, i) => receive({ ...event, id: String(i % 3) })));
+  assert.deepEqual(
+    calls.map(([kind]) => kind),
+    ['page', 'thread', 'reply', 'request'],
+  );
+  await receive({ ...event, id: 'two', resolved: true });
+  assert.ok(store.get('thread-id').incident.recovered);
+});
+
+test('Sentry와 Grafana 웹훅 서명, 오래된 알림, 원문 미노출', async (t) => {
+  const { server, calls } = fixture(t);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const body = JSON.stringify({
+    data: {
+      event: {
+        event_id: 'id',
+        tags: { environment: 'dev', endpoint: 'GET /stats', http_status: '500' },
+        body: 'private',
+      },
+    },
+  });
+  const sign = (s) => createHmac('sha256', 'example').update(s).digest('hex');
+  async function post(path, headers) {
+    return (await fetch(url + path, { method: 'POST', headers, body })).status;
+  }
+  assert.equal(await post('/sentry', {}), 401);
+  assert.equal(
+    await post('/grafana', {
+      'x-grafana-timestamp': '1000000000',
+      'x-grafana-alerting-signature': sign('1000000000:' + body),
+    }),
+    401,
+  );
+  assert.equal(await post('/sentry', { 'sentry-hook-signature': sign(body) }), 202);
+  assert.equal(calls[0][0], 'thread');
+  assert.ok(!JSON.stringify(calls).includes('private'));
+});
+
+test('Loki의 같은 환경·라우트·trace만 근거로 허용하고 예외 메시지를 제거한다', async (t) => {
+  const trace = 'a'.repeat(32),
+    sha = 'b'.repeat(40);
+  const log = {
+    status: 500,
+    route: 'weekly',
+    trace_id: trace,
+    stacktrace: 'private at com.safori.Test.run(Test.java:1)',
+  };
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({
+      data: {
+        result: [
+          {
+            stream: { deployment_environment: 'dev', service_version: sha },
+            values: [[0, JSON.stringify(log)]],
+          },
+        ],
+      },
+    }),
+  );
+  const env = { ALERT_ENV: 'dev', LOKI_URL: 'https://example.org', LOKI_SELECTOR: '{}' };
+  const found = await evidence({ trace, route: 'weekly' }, env);
+  assert.equal(found.sha, sha);
+  assert.ok(!JSON.stringify(found).includes('private'));
+  assert.equal((await evidence({ trace, route: 'other' }, env)).sha, undefined);
+});
+
+test('외부 점검은 3회 실패 시 별도 호출, 20회 성공 후 복구를 통지한다', async () => {
+  const { createProbe } = await import('../probe.js');
+  let ok = false;
+  const notifications = [];
+  const check = createProbe(
+    {
+      PROBE_URL: 'probe',
+      PAGE_WEBHOOK: 'page',
+      PROBE_RECEIVER: 'bot',
+      GRAFANA_SECRET: 'sample',
+      ALERT_ENV: 'dev',
+    },
+    async (url, options) => {
+      if (url === 'probe') return { ok };
+      notifications.push([url, JSON.parse(options.body).alerts?.[0]?.status]);
+      return { ok: true };
+    },
+  );
+  await check();
+  await check();
+  assert.equal(notifications.length, 0);
+  await check();
+  await check();
+  ok = true;
+  for (let i = 0; i < 20; i++) await check();
+  assert.deepEqual(notifications, [
+    ['page', undefined],
+    ['bot', 'firing'],
+    ['bot', 'resolved'],
+  ]);
+});

@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createTasks } from '../tasks.js';
+import { openStore } from '../store.js';
+import { inbound, intent, command, validateDecision } from '../policy.js';
+import { createModels } from '../models.js';
+import { createWorker } from '../work.js';
+
+function fixture(t, actions, worker) {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const sent = [],
+    inputs = [],
+    jobs = [];
+  let seq = 0;
+  const tasks = createTasks({
+    store,
+    discord: { send: (thread, text) => sent.push([thread, text]), start: async (id) => 'new-' + id },
+    models: {
+      decide: async (data, provider) => {
+        inputs.push(data);
+        return {
+          action: actions.shift() ?? 'answer',
+          provider: provider ?? 'openai',
+          reason: '요청 확인',
+          question: '어느 PR인가요?',
+        };
+      },
+    },
+    work: async (job) => {
+      jobs.push(job);
+      return worker ? worker(job) : '분석 완료';
+    },
+  });
+  const send = (text, extra = {}) =>
+    tasks.receive({ thread: 'a', actor: 'u', id: String(++seq), text, ...extra });
+  return { store, send, sent, inputs, jobs };
+}
+
+test('멘션 없이 허용된 사람·스레드에서만 수신하고 봇, 웹훅, 타 채널은 제외', () => {
+  const config = { guild: 'g', channel: 'p', users: ['u'], operators: [], writers: [] };
+  const msg = {
+    guildId: 'g',
+    author: { id: 'u' },
+    channel: { id: 't', parentId: 'p', isThread: () => true },
+    content: '로그인 분석해 줘',
+  };
+  assert.equal(inbound(msg, config).text, msg.content);
+  for (const change of [
+    { author: { id: 'z' } },
+    { author: { id: 'u', bot: true } },
+    { webhookId: 'h' },
+    { system: true },
+    { guildId: 'other' },
+    { channel: { isThread: () => false, id: 'p' } },
+    { channel: { ...msg.channel, parentId: 'other' } },
+  ])
+    assert.equal(inbound({ ...msg, ...change }, config), undefined);
+});
+
+test('자연어 후속 답변은 질문 대상자와 해당 스레드에만 연결하고 중복 메시지를 실행하지 않는다', async (t) => {
+  const { send, store, inputs, jobs } = fixture(t, ['clarify', 'review', 'answer']);
+  await send('누락된 테스트 찾아줘', { id: 'msg' });
+  await send('누락된 테스트 찾아줘', { id: 'msg' });
+  await send('13번이야', { actor: 'someone' });
+  assert.equal(store.get('a').state, 'waiting');
+  await send('23번이야. Claude로 봐줘');
+  await send('새 질문', { thread: 'b' });
+  assert.equal(inputs.length, 3);
+  assert.equal(inputs[1].history[0].answer, '어느 PR인가요?');
+  assert.equal(jobs[0].decision.provider, 'claude');
+  assert.equal(inputs[2].history.length, 0);
+  assert.equal(store.get('a').state, 'ready');
+});
+
+test('잡담, 인용, 원문 인증값은 작업을 생성하지 않는다', async (t) => {
+  const { send, store, inputs } = fixture(t, ['ignore']);
+  await send('고마워!');
+  await send('> 변경해줘');
+  await send('Authorization: Bearer fake');
+  assert.equal(inputs.length, 1);
+  assert.equal(store.get('a'), null);
+});
+
+test('모델의 변경 선택만으로 쓰기 불가, 요청자와 현재 메시지의 권한을 모두 검사', async (t) => {
+  const { send, jobs } = fixture(t, Array(6).fill('change'));
+  await send('수정하지 말고 검토만 해 줘', { writer: true });
+  await send('PR 만들어 줘');
+  await send('PR 만들어 줘', { writer: true, actor: 'other' });
+  await send('고칠 수 있어?', { writer: true });
+  await send('테스트를 추가하고 Draft PR까지 만들어 줘', { writer: true });
+  await send('테스트를 추가해 줘', { writer: true });
+  assert.equal(jobs.length, 2);
+  assert.equal(jobs[0].request.includes('Draft'), true);
+  assert.equal(jobs[1].task.publish, false);
+  assert.equal(intent('멈추지 마').write, false);
+  assert.equal(command('이 작업 멈춰 줘.'), 'stop');
+  assert.equal(command('멈추지 마'), null);
+});
+
+test('진행 중 즉시 중단하고 대기열과 늦은 결과를 무효화한다. 다른 스레드는 계속된다', async (t) => {
+  const entered = Promise.withResolvers(),
+    gate = Promise.withResolvers();
+  const { send, store, sent } = fixture(t, [], async ({ task }) => {
+    if (task.thread === 'a') {
+      entered.resolve();
+      await gate.promise;
+      return '늦은 결과';
+    }
+    return '다른 작업';
+  });
+  const running = send('조사해줘');
+  await entered.promise;
+  const queued = send('다음 질문');
+  await send('멈춰 줘', { actor: 'other' });
+  assert.equal(store.get('a').state, 'running');
+  await send('일단 멈춰 줘');
+  await send('독립적으로 검토', { thread: 'b' });
+  gate.resolve();
+  await Promise.all([running, queued]);
+  assert.equal(store.get('a').state, 'stopped');
+  assert.equal(store.get('b').state, 'ready');
+  assert.ok(!sent.some(([, text]) => text === '늦은 결과'));
+  await send('이어서 진행해 줘');
+  assert.equal(store.get('a').state, 'ready');
+  await send('이 작업은 끝내자');
+  assert.equal(store.get('a').state, 'done');
+});
+
+test('Gemini 실패 시 자동 변경을 보류하고 모델 없이 상태 조회와 중단 가능', async (t) => {
+  const { send, store, inputs } = fixture(t, ['change'], () => {
+    throw new Error('internal payload');
+  });
+  await send('수정해 줘', { writer: true });
+  assert.equal(store.get('a').state, 'handoff');
+  await send('어디까지 됐어?');
+  await send('멈춰줘');
+  assert.equal(inputs.length, 1);
+  assert.equal(store.get('a').state, 'stopped');
+  assert.throws(() => validateDecision({ action: 'deploy' }, ['openai']));
+});
+
+test('Gemini 판단, OpenAI 답변, Claude 리뷰와 누락된 근거 거절', async (t) => {
+  const models = createModels({
+    GEMINI_API_KEY: 'demo',
+    GEMINI_MODEL: 'test',
+    OPENAI_API_KEY: 'demo',
+    OPENAI_MODEL: 'test',
+    ANTHROPIC_API_KEY: 'demo',
+    ANTHROPIC_MODEL: 'test',
+  });
+  const signal = new AbortController().signal;
+  const replies = [
+    { action: 'answer', provider: 'openai', reason: '분석', question: '', pr: 0 },
+    { publish: true, evidence: 'other' },
+  ];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.includes('googleapis'))
+      return Response.json({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(replies.shift()) }] } }],
+      });
+    if (url.includes('openai.com'))
+      return Response.json({ output: [{ content: [{ type: 'output_text', text: 'openai' }] }] });
+    return Response.json({ content: [{ type: 'text', text: 'claude' }] });
+  });
+  const decision = await models.decide({}, 'claude', signal);
+  assert.equal(decision.provider, 'claude');
+  const worker = createWorker({ models });
+  for (const provider of ['openai', 'claude']) {
+    assert.equal(
+      await worker({ task: {}, decision: { ...decision, provider }, request: '분석해 줘', signal }),
+      provider,
+    );
+  }
+  assert.equal(await models.approve({ artifactId: 'expected' }, signal), false);
+});
+
+test('SQLite 재시작 후 중복 요청은 무시하고 진행 중 작업과 미확인 PR은 인계한다', async (t) => {
+  const fs = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await fs.mkdtemp(join(tmpdir(), 'qa-db-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const db = join(dir, 'tasks.sqlite');
+  const first = openStore(db);
+  first.save({ thread: 't', state: 'running', pending: { sha: 'result' } });
+  assert.equal(first.seen('id'), false);
+  first.close();
+  const next = openStore(db);
+  assert.equal(next.seen('id'), true);
+  assert.equal(next.get('t').state, 'handoff');
+  assert.equal(next.get('t').pending.sha, 'result');
+  next.clean();
+  next.close();
+});

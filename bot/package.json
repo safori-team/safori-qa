@@ -1,0 +1,16 @@
+{
+  "name": "safori-task-bot",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node main.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@octokit/auth-app": "8.3.1",
+    "discord.js": "14.28.1"
+  }
+}

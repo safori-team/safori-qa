@@ -1,0 +1,131 @@
+import { Client, Events, GatewayIntentBits, ChannelType } from 'discord.js';
+import { openStore } from './store.js';
+import { createModels } from './models.js';
+import { inbound } from './policy.js';
+import { createTasks } from './tasks.js';
+import { createWorker } from './work.js';
+import { github } from './github.js';
+import { dockerVerifier } from './verify.js';
+import { createAlerts } from './alerts.js';
+
+process.umask(0o077);
+const env = process.env;
+const ids = (value) =>
+  (value ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+const config = {
+  guild: env.DISCORD_GUILD_ID,
+  channel: env.DISCORD_CHANNEL_ID,
+  allowRoot: env.ALLOW_CHANNEL_REQUESTS === 'true',
+  users: ids(env.DISCORD_USERS),
+  writers: ids(env.DISCORD_WRITERS),
+  operators: ids(env.DISCORD_OPERATORS),
+};
+if (!env.DISCORD_TOKEN || !config.guild || !config.channel || !config.users.length)
+  throw new Error('Discord configuration');
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  allowedMentions: { parse: [], repliedUser: false },
+});
+const store = openStore(env.TASK_DB ?? './data/tasks.sqlite');
+const models = createModels(env);
+const git = await github(env);
+const verify = dockerVerifier(env);
+const publishEnabled = env.PUBLISH_DRAFT === 'true';
+if (publishEnabled && (!git || !verify)) throw new Error('missing GitHub or verifier');
+const work = createWorker({ models, git, verify, publishEnabled });
+let root;
+const discord = {
+  async start(id) {
+    const message = await root.messages.fetch(id);
+    const thread = message.thread ?? (await message.startThread({ name: 'QA 작업 ' + id.slice(-6) }));
+    return thread.id;
+  },
+  async send(id, content) {
+    const thread = await client.channels.fetch(id).catch(() => null);
+    if (thread?.isThread() && thread.parentId === config.channel) return thread.send(content);
+    // 스레드를 만들기 전 요청자에게 보내는 입력 오류
+    if (!thread && config.allowRoot) return (await root.messages.fetch(id)).reply(content);
+    throw new Error('invalid thread');
+  },
+  async alert(title) {
+    const message = await root.send(title);
+    return (await message.startThread({ name: title.slice(0, 90) })).id;
+  },
+  async page(key) {
+    if (env.PAGE_WEBHOOK) {
+      const response = await fetch(env.PAGE_WEBHOOK, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: 'P1 · ' + key, allowed_mentions: { parse: [] } }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error('paging failed');
+    }
+  },
+};
+const tasks = createTasks({
+  store,
+  discord,
+  models,
+  work,
+  repo: git?.repo,
+  autoFix: env.AUTO_FIX === 'true',
+});
+client.once(Events.ClientReady, async () => {
+  root = await client.channels.fetch(config.channel);
+  if (root?.type !== ChannelType.GuildText || root.guildId !== config.guild) throw new Error('check channel');
+  store.clean();
+  setInterval(() => store.clean(), 86400000).unref();
+  if (git && env.REPORT_CHECKS === 'true') {
+    setInterval(async () => {
+      for (const task of store.published()) {
+        try {
+          if (task.reported === task.pr.sha) continue;
+          const result = await git.checks(task.pr.sha, AbortSignal.timeout(15000));
+          const latest = store.get(task.thread);
+          if (!result || latest.pr?.sha !== task.pr.sha) continue;
+          await discord.send(
+            task.thread,
+            'CI ' + result + ' · ' + task.pr.sha.slice(0, 8) + ' · ' + task.pr.url,
+          );
+          const saved = store.get(task.thread);
+          saved.reported = task.pr.sha;
+          store.save(saved);
+        } catch {
+          console.error('CI report failed');
+        }
+      }
+    }, 60000).unref();
+  }
+  if (env.ALERT_PORT) {
+    if (
+      !env.ALERT_ENV ||
+      !env.ALERT_ROUTES ||
+      !env.ALERT_ENVIRONMENTS ||
+      !config.operators.length ||
+      !(env.GRAFANA_SECRET || env.SENTRY_SECRET)
+    )
+      throw new Error('alert configuration');
+    JSON.parse(env.ALERT_ROUTES);
+    const alerts = createAlerts({ env, store, discord, tasks });
+    alerts.server.listen(Number(env.ALERT_PORT), '127.0.0.1');
+    setInterval(() => alerts.tick().catch(() => console.error('paging failed')), 30000).unref();
+  }
+  console.log('Discord task bot ready. Draft publishing:', publishEnabled);
+});
+client.on(Events.MessageCreate, async (message) => {
+  if (!root) return;
+  try {
+    await tasks.receive(inbound(message, config));
+  } catch {
+    console.error('Discord task processing failed');
+  }
+});
+client.on(Events.Error, () => console.error('Gateway connection error'));
+client.on(Events.ShardDisconnect, (event) => {
+  if (event.code === 4014) console.error('Check the Message Content intent in the Discord developer portal.');
+});
+await client.login(env.DISCORD_TOKEN);

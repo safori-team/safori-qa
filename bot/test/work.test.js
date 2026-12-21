@@ -1,0 +1,213 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createWorker, editFiles } from '../work.js';
+import { github } from '../github.js';
+
+const path = 'src/stats.js';
+const change = { path, before: 'throw Error()', after: 'return 0' };
+const regression = { path: 'test/stats.test.js', before: '', after: 'assert.equal(stats(), 0)' };
+const prefixes = ['src/', 'test/'];
+const snapshot = { sha: 'source', baseSha: 'source', entries: [{ path }] };
+const sources = { [path]: 'if (!entries) throw Error()' };
+
+test('없는 파일 덮어쓰기, 금지 경로, 임의 삭제와 유일하지 않은 교체를 거절한다', () => {
+  for (const edit of [
+    { ...change, after: '' },
+    { ...change, before: 'wrong' },
+    { ...change, before: '' },
+    ...[
+      'src/../ci.js',
+      'src/auth/user.js',
+      'src/secret.js',
+      'src/.env',
+      'test/../../bin.js',
+      'scripts/run.js',
+    ].map((path) => ({ ...regression, path })),
+  ]) {
+    assert.throws(() => editFiles([edit], sources, snapshot, prefixes));
+  }
+  assert.equal(editFiles([change], sources, snapshot, prefixes)[path], 'if (!entries) return 0');
+});
+
+function fixture({ passes, approved = true, enabled = true, incident = false }) {
+  const writes = [],
+    records = [],
+    tests = [];
+  const task = {
+    thread: '123',
+    version: 1,
+    publish: true,
+    ...(incident ? { incident: { evidence: { sha: 'deployed' } } } : {}),
+  };
+  const worker = createWorker({
+    models: {
+      execute: async (_, prompt) =>
+        JSON.stringify(prompt.includes('paths') ? { paths: [path] } : { edits: [regression, change] }),
+      approve: async () => approved,
+    },
+    git: {
+      repo: 'qa/sample',
+      prefixes,
+      snapshot: async () => snapshot,
+      files: async () => sources,
+      publish: async (...args) => {
+        writes.push(args);
+        return { number: 1, url: 'link' };
+      },
+    },
+    verify: async ({ sha, changes }) => {
+      tests.push([sha, Object.keys(changes)]);
+      return passes.shift();
+    },
+    publishEnabled: enabled,
+  });
+  const run = () =>
+    worker({
+      task,
+      decision: { action: 'change', provider: 'claude' },
+      request: 'PR 만들어 줘',
+      signal: new AbortController().signal,
+      checkpoint: () => {},
+      record: (record) => records.push(record),
+    });
+  return { run, writes, tests, records };
+}
+
+test('일반 작업은 배포본 없이 검증하고, 장애 수정은 배포본과 기준 커밋에서 각각 재현한다', async () => {
+  const normal = fixture({ passes: [true] });
+  await normal.run();
+  assert.equal(normal.tests.length, 1);
+  assert.equal(normal.writes.length, 1);
+  const incident = fixture({ incident: true, passes: [true, false, true, false, true] });
+  await incident.run();
+  assert.deepEqual(
+    incident.tests.map(([sha, paths]) => [sha, paths.length]),
+    [
+      ['deployed', 0],
+      ['deployed', 1],
+      ['source', 0],
+      ['source', 1],
+      ['source', 2],
+    ],
+  );
+  assert.equal(incident.records[0].artifactId, incident.writes[0][3]);
+});
+
+test('검증 실패, 재현 불가, Gemini 보류, 관찰 모드에서는 PR을 만들지 않는다', async () => {
+  for (const options of [
+    { passes: [false] },
+    { incident: true, passes: [true, true] },
+    { passes: [true], approved: false },
+  ]) {
+    const f = fixture(options);
+    await assert.rejects(f.run());
+    assert.equal(f.writes.length, 0);
+  }
+  const f = fixture({ passes: [true], enabled: false });
+  assert.match(await f.run(), /관찰 모드/);
+  assert.equal(f.writes.length, 0);
+});
+
+test('GitHub Draft PR을 한 번만 만들고 후속 수정은 fast-forward만 허용한다', async () => {
+  const repo = 'qa/sample',
+    branch = 'fix/task-123';
+  let head,
+    pr,
+    calls = [];
+  const git = await github(
+    { TASK_REPOSITORY: repo, TASK_PATHS: 'src/', TASK_BASE: 'main' },
+    async (url, signal, method, data) => {
+      calls.push({ url, method, data });
+      if (url.endsWith('/heads/main')) return { object: { sha: 'source' } };
+      if (url.includes('/git/commits/')) return { tree: { sha: 'base-tree' } };
+      if (url === '/git/trees') {
+        assert.equal(data.base_tree, 'base-tree');
+        return { sha: 'tree' };
+      }
+      if (url === '/git/commits') return { sha: head ? 'second' : 'first' };
+      if (url === '/git/refs') {
+        head = data.sha;
+        return {};
+      }
+      if (url.endsWith('/heads/' + branch)) {
+        if (method === 'PATCH') {
+          assert.equal(data.force, false);
+          head = data.sha;
+        }
+        return { object: { sha: head } };
+      }
+      if (url === '/pulls') {
+        assert.ok(data.draft);
+        pr = {
+          number: 12,
+          draft: true,
+          state: 'open',
+          base: { ref: 'main' },
+          head: { ref: branch, repo: { full_name: repo } },
+        };
+        return pr;
+      }
+      if (url === '/pulls/12') return { ...pr, head: { ...pr.head, sha: head } };
+      throw new Error('unexpected request ' + url);
+    },
+  );
+  const task = { thread: '123' },
+    signal = new AbortController().signal;
+  const publish = () =>
+    git.publish(task, { ...snapshot, sha: task.pr?.sha ?? 'source' }, sources, 'verified', signal, () => {});
+  task.pr = await publish();
+  task.pr = await publish();
+  assert.equal(head, 'second');
+  assert.equal(calls.filter((x) => x.url === '/pulls').length, 1);
+  head = 'human';
+  await assert.rejects(publish(), /changed head/);
+  assert.equal(head, 'human');
+});
+
+test('종단 흐름: 자연어 요청 → 모델 전환 → 검증 → 같은 Draft PR 갱신', async (t) => {
+  const { createTasks } = await import('../tasks.js');
+  const { openStore } = await import('../store.js');
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const actions = ['change', 'review', 'change'],
+    executed = [],
+    prIds = [];
+  const models = {
+    decide: async (_, provider) => ({
+      action: actions.shift(),
+      provider: provider || 'openai',
+      reason: '근거 확인',
+      pr: 0,
+    }),
+    execute: async (provider, prompt) => {
+      executed.push(provider);
+      if (prompt.includes('변경점만')) return '실패 조건 확인';
+      return JSON.stringify(prompt.includes('paths') ? { paths: [path] } : { edits: [change] });
+    },
+    approve: async () => true,
+  };
+  const work = createWorker({
+    models,
+    publishEnabled: true,
+    verify: async () => true,
+    git: {
+      repo: 'org/sample',
+      prefixes,
+      files: async () => sources,
+      snapshot: async () => snapshot,
+      review: async (number) => ({ number, sha: 'commit', diff: 'review' }),
+      publish: async (task) => {
+        prIds.push(task.pr?.number);
+        return { number: 123, url: 'test-link' };
+      },
+    },
+  });
+  const tasks = createTasks({ store, models, work, discord: { send: async () => {} } });
+  const send = (id, text) => tasks.receive({ thread: 'thread', actor: 'member', writer: true, id, text });
+  await send('a', 'OpenAI로 테스트를 추가하고 Draft PR까지 만들어 줘');
+  await send('b', 'Claude한테 실패 경로도 검토해 달라고 해줘');
+  await send('c', '타임아웃 케이스도 추가해 줘');
+  assert.deepEqual(prIds, [undefined, 123]);
+  assert.deepEqual(executed, ['openai', 'openai', 'claude', 'openai', 'openai']);
+  assert.equal(store.get('thread').pr.number, 123);
+});

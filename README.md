@@ -11,6 +11,12 @@ Safori 안드로이드 앱의 실제 사용 흐름을 자동으로 확인하는 
 
 > **현재 상태:** 초기 구축 단계입니다. 아래 [처음 설정하기](#처음-설정하기)가 끝나야 실제로 동작하고, 에뮬레이터 실행은 아직 실제 앱으로 검증하지 않았습니다.
 
+## Discord 작업 봇
+
+[설정과 실행 방법](bot/README.md) · [구현 이슈 #14](https://github.com/safori-team/safori-qa/issues/14)
+
+승인된 스레드에 자연어로 작업을 요청하고 같은 대화에서 답변, 코드 검토, 검증된 Draft PR을 받습니다. 봇은 QA 콘솔과 별도로 실행합니다. 기본 설정에서 자동 수정과 PR 발행은 꺼져 있습니다.
+
 ## 콘솔 사용법
 
 ### 시나리오 등록하기
@@ -91,7 +97,7 @@ flowchart LR
   G -->|검증됨 실패| I[GitHub Issues]
 ```
 
-상시 켜진 인스턴스가 없습니다. Lambda는 요청이 있을 때만 돌고, 실행은 public 레포의 GitHub Actions 표준 러너에서 합니다. AWS 리소스는 SAFORI-Server의 `infra/shared/qa.tf`에 있습니다.
+QA 콘솔에는 상시 켜진 인스턴스가 없습니다. Lambda는 요청이 있을 때만 돌고, 실행은 public 레포의 GitHub Actions 표준 러너에서 합니다. AWS 리소스는 SAFORI-Server의 `infra/shared/qa.tf`에 있습니다.
 
 | 경로 | 역할 |
 |---|---|
