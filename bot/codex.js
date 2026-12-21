@@ -1,31 +1,11 @@
-import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { withCli } from './cli.js';
 
-// CLI가 자체 로그인 상태를 사용한다. 봇의 토큰이나 다른 API 키는 전달하지 않는다.
-export function cliEnvironment(env) {
-  const keys = ['PATH', 'HOME', 'CODEX_HOME', 'LANG', 'TMPDIR', 'USER', 'SYSTEMROOT'];
-  return Object.fromEntries(keys.filter((key) => env[key]).map((key) => [key, env[key]]));
-}
-
-function invoke(args, options, input) {
-  return new Promise((resolve, reject) => {
-    const child = execFile('codex', args, options, (error, stdout, stderr) => {
-      if (error) return reject(new Error('codex execution'));
-      resolve(stdout + stderr);
-    });
-    child.stdin?.on('error', () => reject(new Error('codex input')));
-    child.stdin?.end(input);
-  });
-}
-
-export async function runCodex(env, system, input, signal) {
-  signal.throwIfAborted();
-  const cwd = await mkdtemp(join(tmpdir(), 'qa-codex-'));
-  try {
-    const options = { cwd, env: cliEnvironment(env), signal, timeout: 120000, maxBuffer: 1024 * 1024 };
-    const login = await invoke(['login', 'status'], { ...options, timeout: 10000 });
+export function runCodex(env, system, input, signal) {
+  return withCli('codex', env, signal, async (invoke, cwd) => {
+    const { stdout, stderr } = await invoke(['login', 'status']);
+    const login = stdout + stderr;
     if (!/^Logged in using ChatGPT\s*$/im.test(login)) throw new Error('codex login');
     const output = join(cwd, 'answer.txt');
     const args = [
@@ -53,14 +33,7 @@ export async function runCodex(env, system, input, signal) {
       output,
       '-',
     ];
-    await invoke(
-      args,
-      options,
-      system + '\n제공된 JSON 자료만 사용한다. 파일 및 외부 도구 접근 금지.\n' + input,
-    );
-    signal.throwIfAborted();
-    return (await readFile(output, 'utf8')).trim();
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
+    await invoke(args, system + '\n제공된 JSON 자료만 사용한다. 파일 및 외부 도구 접근 금지.\n' + input);
+    return readFile(output, 'utf8');
+  });
 }

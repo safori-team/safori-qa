@@ -20,11 +20,19 @@ chmod 600 .env
 
 슬래시 명령과 멘션은 필요 없다. 봇·웹훅·시스템·중복 메시지는 제외한다. 먼저 메시지를 보낸 작업 소유자 또는 운영자가 중단·재개·종료할 수 있다. 중단은 이미 전송한 외부 요청을 되돌리지 않는다. 재개 후에는 다음 지시를 보낸다. 장애의 인수와 종료는 `DISCORD_OPERATORS`에 지정한 당직자가 담당한다. 이 ID들도 `DISCORD_USERS`에 포함해야 한다.
 
-### OpenAI 실행 방식
+### 개인 구독으로 실행하기
 
-- **개인 ChatGPT 구독** — 예제의 `OPENAI_MODE=codex`를 유지한다. 봇과 같은 OS 계정에 Codex CLI를 설치하고 `codex login`에서 ChatGPT로 로그인한다. `codex login status`가 `Logged in using ChatGPT`인지 확인한다. `OPENAI_API_KEY`와 `OPENAI_MODEL`은 비워 둔다. `DISCORD_USERS`에는 본인 ID 하나만 넣고 혼자 사용하는 비공개 채널과 신뢰하는 호스트에서 실행한다. 로그인한 호스트가 켜져 있어야 한다.
-- **API** — `OPENAI_MODE=api`에서 OpenAI 또는 Anthropic 키와 모델 ID를 하나 이상 설정한다. 기존 설정과의 호환을 위해 모드를 생략하면 API 방식이다. Anthropic은 어느 모드든 키와 모델을 함께 설정했을 때만 사용하며 별도 과금된다.
-- 구독 모드는 [Codex CLI의 저장된 인증](https://developers.openai.com/codex/noninteractive)을 사용해 임시 디렉터리에서 읽기 전용으로 실행한다. API 인증으로 로그인했거나 CLI 실행이 실패하면 중단한다. 유료 API로 재시도하지 않는다. Gemini 판단과 GitHub 발행·검증 절차는 동일하다. 비공개 채널에 들어오는 입력도 신뢰할 수 없는 자료로 취급하고 운영 호스트의 인증 파일을 복사하지 않는다.
+예제는 두 구독을 함께 사용한다. 봇을 실행하는 OS 계정에서 각 CLI에 직접 로그인한다. `DISCORD_USERS`에는 본인의 사용자 ID 하나만 넣고 혼자 사용하는 비공개 채널을 지정한다. 로그인한 호스트가 켜져 있어야 한다. 인증 파일과 토큰을 복사하거나 공유하지 않는다.
+
+| 실행기 | 환경변수 | 최초 로그인 | 로그인 확인 |
+| --- | --- | --- | --- |
+| [ChatGPT 구독](https://developers.openai.com/codex/noninteractive) | `OPENAI_MODE=codex` | `codex login`에서 ChatGPT 선택 | `codex login status`에서 ChatGPT 확인 |
+| [Claude 구독](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) | `ANTHROPIC_MODE=claude` | `claude auth login --claudeai` | `claude auth status --json`에서 `authMethod`가 `claude.ai`이고 구독 종류가 표시되는지 확인 |
+
+- 구독을 쓰는 실행기의 API 키와 모델 ID는 비워 둔다. Gemini 판단용 키와 모델 ID는 계속 필요하다. “클로드로 검토해 줘”, “코덱스로 원인을 정리해 줘”처럼 지정할 수 있다. 지정하지 않으면 Gemini가 활성화된 실행기 중에서 선택한다.
+- 봇은 매번 로그인 상태를 확인한다. Codex는 읽기 전용으로, Claude Code는 `--safe-mode`, `--restricted`, `--strict-mcp-config`, `--tools ""`를 지원하는 버전으로 실행한다. Claude에는 표준 입력으로 자료를 전달하고 세션을 저장하지 않는다. GitHub 검증과 발행은 봇이 별도로 처리한다.
+- 인증 확인이나 실행에 실패하면 해당 작업을 보류한다. 봇은 API 키로 재시도하지 않는다. Claude 계정에서 [Usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)를 활성화했다면 구독 한도를 넘긴 사용량이 별도 과금될 수 있다. 구독 한도 내에서만 쓰려면 계정의 Settings → Usage에서 이 옵션을 끈다.
+- 한쪽을 사용하지 않으려면 해당 모드 변수를 삭제하고 키와 모델 ID도 비워 둔다. 기존 설정과의 호환을 위해 모드를 생략하거나 `api`로 지정하면 해당 서비스의 키와 모델 ID가 모두 있을 때만 API를 사용한다. OpenAI는 `OPENAI_API_KEY`와 `OPENAI_MODEL`, Anthropic은 `ANTHROPIC_API_KEY`와 `ANTHROPIC_MODEL`을 사용한다. 실행기는 최소 하나 필요하다.
 
 **데이터 경계** — 허용된 사람의 메시지는 잡담 분류에도 Gemini로 전송될 수 있다. 최근 8회 대화와 선택한 코드·PR 변경점이 외부 모델에 전달될 수 있다. 정규식 필터는 일부 인증값과 개인정보만 인식한다. 실사용자 데이터나 로그 원문, 비밀값을 입력하지 않는다. 모든 참여자가 대상 저장소와 결과를 볼 수 있는 전용 채널만 사용한다. DB와 백업 접근을 제한한다. 완료된 작업과 중복 방지·판단 기록은 30일 후 정리한다. 제공자별 사용량 한도는 각 계정에도 설정한다.
 

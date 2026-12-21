@@ -159,6 +159,8 @@ export function createTasks({ store, discord, models, work, repo, autoFix = fals
         store.record(thread, { event: event.id, action: 'handoff' });
       }
       const detail = {
+        'claude login': '봇 실행 계정에서 claude auth login --claudeai로 Claude 구독에 로그인해 주세요.',
+        'claude execution': 'Claude Code 실행에 실패했습니다. CLI 버전과 구독 한도를 확인해 주세요.',
         'codex login': '봇을 실행하는 계정에서 codex login으로 ChatGPT에 로그인해 주세요.',
         'codex execution': '로컬 Codex CLI 실행에 실패했습니다. 설치와 구독 한도를 확인해 주세요.',
         provider: '요청한 실행 모델이 설정되지 않았습니다.',

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 
-import { cliEnvironment } from '../codex.js';
+import { cliEnvironment } from '../cli.js';
 import { createModels } from '../models.js';
 import { intent } from '../policy.js';
 
@@ -63,7 +63,10 @@ test('API 키 없이 ChatGPT 인증으로 표준 입력을 전달하고 마지�
   ])
     assert.ok(args.includes(flag));
   assert.ok(!keys.some((key) => key.includes('API_KEY') || key.includes('TOKEN')));
-  assert.deepEqual(cliEnvironment({ ...env, OPENAI_API_KEY: 'test' }), { PATH: env.PATH, HOME: env.HOME });
+  assert.deepEqual(cliEnvironment({ ...env, OPENAI_API_KEY: 'test' }, 'codex'), {
+    PATH: env.PATH,
+    HOME: env.HOME,
+  });
   await assert.rejects(access(cwd), { code: 'ENOENT' });
 });
 
