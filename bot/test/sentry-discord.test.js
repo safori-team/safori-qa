@@ -1,4 +1,7 @@
 import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { sentryCard, sentryDiscord, sentryDiscordSettings } from '../sentry-discord.js';
 import { openStore } from '../store.js';
@@ -15,6 +18,12 @@ const env = {
   DISCORD_SENTRY_AUTHOR_ID: sender,
 };
 const config = sentryDiscordSettings(env);
+const prod1 = '20000000000000001',
+  prod2 = '20000000000000002';
+const combined = sentryDiscordSettings({
+  ...env,
+  DISCORD_SENTRY_PRODUCTION_CHANNELS: [prod1, prod2].join(','),
+});
 const embed = {
   url: 'https://example.sentry.io/issues/123/?source=discord',
   title: 'AxiosError',
@@ -37,6 +46,8 @@ test('채널과 발신자를 함께 설정한 alpha에서만 Sentry 알림을 �
     { DISCORD_SENTRY_CHANNELS: '' },
     { SENTRY_ORG: 'bad.host' },
     { ALERT_ENV: 'production' },
+    { DISCORD_SENTRY_PRODUCTION_CHANNELS: c1 },
+    { DISCORD_SENTRY_PRODUCTION_CHANNELS: 'not-an-id' },
   ])
     assert.throws(() => sentryDiscordSettings({ ...env, ...cfg }));
   for (const override of [
@@ -81,9 +92,9 @@ test('로그인 요청과 4053을 함께 확인한 경우만 비밀번호 불일
   assert.equal(parse({ description: 'timeout of 15000ms exceeded' }).timeout, true);
 });
 
-function fixture(t) {
-  const store = openStore(':memory:');
-  t.after(() => store.close());
+function fixture(t, options = {}) {
+  const store = options.store ?? openStore(':memory:');
+  if (!options.store) t.after(() => store.close());
   const starts = [],
     sent = [],
     data = [];
@@ -99,35 +110,53 @@ function fixture(t) {
     assert.equal(minutes, 60);
     return 'Grafana Tempo · alpha · 최근 1시간\n5xx 0건';
   };
-  const handle = sentryDiscord({ config, store, models, readGrafana, readHttp });
-  function message(channelId = c1, id = card.id) {
-    const thread = { id, guildId: 'server', parentId: channelId, send: async (text) => sent.push(text) };
+  const threads = options.threads ?? new Map(),
+    edits = [];
+  const handle = sentryDiscord({ config: combined, store, models, readGrafana, readHttp, ...options });
+  function message(channelId = c1, id = card.id, issue = '123') {
+    const thread = {
+      id,
+      guildId: 'server',
+      parentId: channelId,
+      send: async (text) => {
+        sent.push(text);
+        return { id: 'receipt-' + id };
+      },
+      messages: { edit: async (receipt, content) => edits.push([receipt, content]) },
+    };
+    const production = [prod1, prod2].includes(channelId);
     return {
       ...card,
+      client: { channels: { fetch: async (id) => threads.get(id) } },
       id,
       channelId,
       content: 'do not echo this',
       embeds: [
         {
           ...embed,
+          url: 'https://example.sentry.io/issues/' + issue + '/?source=discord',
           description: embed.description + ' raw payload',
-          fields: [...embed.fields, { name: 'User', value: 'private@example.org' }],
+          fields: [
+            { name: 'environment', value: production ? 'production' : 'user-dev' },
+            { name: 'User', value: 'private@example.org' },
+          ],
         },
       ],
       startThread: async ({ name }) => {
         starts.push(name);
+        threads.set(id, thread);
         return thread;
       },
     };
   }
-  return { handle, store, starts, sent, data, message, models };
+  return { handle, store, starts, sent, data, message, models, edits, threads };
 }
 
 test('두 개발 채널의 새 알림 원문에 수신, 지표 조회, 분석 결과를 한 번씩만 보낸다', async (t) => {
   const f = fixture(t);
   const first = f.message();
   await Promise.all([f.handle(first), f.handle(first)]);
-  await f.handle(f.message(c2, '10000000000000005'));
+  await f.handle(f.message(c2, '10000000000000005', '124'));
   assert.equal(f.starts.length, 2);
   assert.equal(f.sent.length, 6);
   assert.equal(f.data.length, 2);
@@ -181,7 +210,9 @@ test('동시 수신 시 AI 분석은 최대 두 건씩 진행하고 대기한 �
     done++;
     return '확인';
   };
-  const jobs = Array.from({ length: 4 }, (_, i) => f.handle(f.message(c1, '1000000000000000' + i)));
+  const jobs = Array.from({ length: 4 }, (_, i) =>
+    f.handle(f.message(c1, '1000000000000000' + i, String(i + 1))),
+  );
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(active, 2);
   assert.equal(f.sent.filter((x) => x.includes('이어서')).length, 2);
@@ -190,4 +221,123 @@ test('동시 수신 시 AI 분석은 최대 두 건씩 진행하고 대기한 �
   assert.equal(peak, 2);
   assert.equal(done, 4);
   assert.equal(f.sent.filter((x) => x.startsWith('분석 완료')).length, 4);
+});
+
+test('운영 채널은 신뢰한 Sentry 운영 카드만 받고 개발 환경이나 위조된 발신자는 거부한다', () => {
+  const event = { ...card, channelId: prod1 };
+  assert.equal(sentryCard(event, combined), undefined);
+  for (const label of ['prod', 'production', 'user-prod', 'care-prod']) {
+    const msg = { ...event, embeds: [{ ...embed, fields: [{ name: 'Environment', value: label }] }] };
+    assert.equal(sentryCard(msg, combined).production, true);
+    for (const patch of [
+      { channelId: c1 },
+      { guildId: 'other' },
+      { webhookId: 'x' },
+      { author: { bot: true, id: c2 } },
+    ])
+      assert.equal(sentryCard({ ...msg, ...patch }, combined), undefined);
+  }
+  for (const patch of [
+    { footer: { text: '[project/dev] 개발 알림' } },
+    { fields: [{ name: 'environment', value: 'staging' }] },
+    {
+      fields: [
+        { name: 'environment', value: 'production' },
+        { name: 'environment', value: 'alpha' },
+      ],
+    },
+  ]) {
+    assert.equal(sentryCard({ ...event, embeds: [{ ...embed, fields: [], ...patch }] }, combined), undefined);
+  }
+});
+
+test('동시에 수신한 같은 운영 이슈는 첫 알림만 분석하고 건수를 갱신하며 개발 이슈와 분리한다', async (t) => {
+  const f = fixture(t, {
+    productionReaders: {
+      readGrafana: async () => 'Grafana 조회 성공 · 활성 알림 3건',
+      readHttp: async () => 'Grafana Tempo · prod · 최근 1시간\n5xx 2건',
+    },
+  });
+  const first = f.message(prod1);
+  const copy = f.message(prod2, '10000000000000005');
+  copy.embeds[0].url = 'https://example.sentry.io/issues/123?referrer=other';
+  await Promise.all([first, copy, first, f.message(prod1, '10000000000000006')].map((m) => f.handle(m)));
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.data.length, 1);
+  assert.match(f.sent[0], /production.*400[\s\S]*prod HTTP/);
+  assert.match(f.sent[1], /3건[\s\S]*5xx 2건/);
+  assert.doesNotMatch(
+    JSON.stringify([f.sent, f.data, f.starts]),
+    /alpha|private@example|raw payload|issues\/123|"issue"/,
+  );
+  assert.equal(f.store.discordSentryCount(0), 3);
+  assert.deepEqual(
+    f.edits.map(([id]) => id),
+    ['receipt-' + first.id, 'receipt-' + first.id],
+  );
+  assert.match(f.edits.at(-1)[1], /3건/);
+  await f.handle(f.message(c1, '10000000000000007'));
+  assert.equal(f.data.length, 2);
+  assert.match(f.data[1].http, /alpha/);
+  await f.handle(f.message(prod1, '10000000000000008', '456'));
+  assert.equal(f.data.length, 3);
+});
+
+test('운영 지표 조회가 실패해도 alpha 자료로 대체하지 않고 운영 알림 자체를 분석한다', async (t) => {
+  const f = fixture(t, {
+    productionReaders: {
+      readGrafana: async () => {
+        throw Error('secret');
+      },
+      readHttp: async () => 'Grafana Tempo · alpha · 최근 1시간\n5xx 777건',
+    },
+  });
+  await f.handle(f.message(prod2));
+  assert.match(f.sent.at(-1), /분석 완료/);
+  assert.match(f.data[0].http, /집계 조회 실패/);
+  assert.match(f.data[0].active, /조회 실패/);
+  assert.doesNotMatch(JSON.stringify([f.sent, f.data]), /alpha|777|secret/);
+});
+
+test('첫 스레드 생성 실패가 다음 운영 알림을 막지 않으며 삭제된 스레드는 다시 연다', async (t) => {
+  const f = fixture(t);
+  const failed = f.message(prod1);
+  failed.startThread = async () => {
+    throw Error('no permission');
+  };
+  const second = f.message(prod1, '10000000000000005');
+  await Promise.all([assert.rejects(f.handle(failed), /no permission/), f.handle(second)]);
+  assert.equal(f.data.length, 1);
+  f.threads.delete(second.id);
+  await f.handle(f.message(prod1, '10000000000000006'));
+  assert.equal(f.data.length, 2);
+});
+
+test('재시작 후에도 첫 스레드를 유지하고 마지막 알림에서 24시간이 지나면 새 스레드를 연다', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'discord-sentry-'));
+  const path = join(dir, 'test.db');
+  const firstStore = openStore(path);
+  const threads = new Map();
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const first = fixture(t, { store: firstStore, threads });
+  await first.handle(first.message(prod1));
+  firstStore.close();
+  const secondStore = openStore(path);
+  t.after(() => {
+    secondStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const next = fixture(t, { store: secondStore, threads });
+  const hour = 3600000;
+  now += 23 * hour;
+  await next.handle(next.message(prod2, '10000000000000005'));
+  now += 23 * hour;
+  await next.handle(next.message(prod1, '10000000000000006'));
+  assert.equal(next.starts.length, 0);
+  assert.match(first.edits.at(-1)[1], /3건/);
+  now += 24 * hour;
+  await next.handle(next.message(prod2, '10000000000000007'));
+  assert.equal(next.starts.length, 1);
+  assert.equal(next.data.length, 1);
 });

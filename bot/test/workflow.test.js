@@ -138,6 +138,47 @@ test('코드 접근 질문에서 공개 저장소만 안내하고 선택한 저�
   assert.deepEqual(f.calls, ['snapshot']);
 });
 
+test('프로젝트 변경 가능성은 저장소를 먼저 묻고 원래 질문을 이어서 읽기만 한다', async (t) => {
+  const f = fixture(t, ['원문을 첨부해 주세요', read, 'src/stats.js에서 확인했습니다']);
+  const question = '최근 배포한 통계 화면에서 빈 항목을 제거할 수 있어?';
+  await f.send(question);
+  assert.match(f.sent.at(-1), /어느 저장소/);
+  assert.deepEqual(f.inputs, []);
+  await f.send('demo-server');
+  assert.ok(f.inputs[0].request.includes(question));
+  assert.match(f.inputs[1].prompt, /아직 소스를 확인하지 않았다/);
+  assert.doesNotMatch(f.inputs.at(-1).prompt, /아직 소스를 확인하지 않았다/);
+  assert.deepEqual(f.calls, ['snapshot', path]);
+  assert.match(f.sent.at(-1), /demo-server · aaaaaaaa/);
+  assert.doesNotMatch(f.sent.join(' '), /첨부/);
+  assert.equal(f.store.get('thread').publish, false);
+});
+
+test('일반 질문도 근거가 필요하면 모델이 저장소 지정을 요청하고 서버가 조회 권한을 확인한다', async (t) => {
+  const f = fixture(t, [{ needsRepository: true }, read, 'src/stats.js를 확인했습니다']);
+  const question = '통계가 비어 있을 땐 뭘 보여줘?';
+  await f.send(question);
+  assert.match(f.inputs[0].prompt, /needsRepository/);
+  assert.match(f.sent.at(-1), /어느 저장소/);
+  assert.doesNotMatch(f.sent.at(-1), /demo-hidden/);
+  await f.send('demo-hidden');
+  assert.match(f.sent.at(-1), /비공개 스레드/);
+  assert.deepEqual(f.calls, []);
+  await f.send('demo-server');
+  assert.ok(f.inputs[1].request.includes(question));
+  assert.deepEqual(f.calls, ['snapshot', path]);
+  assert.equal(f.writes.length, 0);
+});
+
+test('조사 중 소스를 읽기 전에 계속 일반론을 답하면 한 번만 재시도하고 대상을 좁혀 묻는다', async (t) => {
+  const f = fixture(t, [{ question: '원문 첨부 부탁드립니다' }, '원문이 없어 확인하지 못합니다']);
+  await f.send('demo-server 통계 코드 확인해 줘');
+  assert.equal(f.inputs.length, 2);
+  assert.deepEqual(f.calls, ['snapshot']);
+  assert.match(f.sent.at(-1), /기능 이름이나 경로/);
+  assert.doesNotMatch(f.sent.join(' '), /원문/);
+});
+
 test('명시한 두 서비스의 결과를 확보하고 AI가 추가로 경로 검색과 코드 조회를 선택하면 검증 후 같은 Draft PR을 갱신한다', async (t) => {
   const f = fixture(t, [{ tool: 'feature.find', query: 'stats' }, read, fix, read, fix]);
   await f.send('demo-server에서 Sentry와 Grafana 오류를 대조하고 관련 코드 수정해 줘');

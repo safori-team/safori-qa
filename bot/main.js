@@ -85,7 +85,18 @@ const discord = {
 };
 const readGrafana = grafanaReader(env);
 const readHttp = httpMetricsReader(env);
-const handleSentry = sentryDiscord({ config: sentryConfig, store, models, readGrafana, readHttp });
+// 운영 카드는 별도의 조회 범위와 Tempo 캐시를 사용한다. alpha 폴러와 자동 수정 설정은 공유하지 않는다.
+const prod = { ...env, ALERT_ENV: 'prod', ALERT_ENVIRONMENTS: 'prod,production' };
+const handleSentry = sentryDiscord({
+  config: sentryConfig,
+  store,
+  models,
+  readGrafana,
+  readHttp,
+  productionReaders: sentryConfig?.production.size
+    ? { readGrafana: grafanaReader(prod), readHttp: httpMetricsReader(prod) }
+    : null,
+});
 const tasks = createTasks({
   store,
   discord,

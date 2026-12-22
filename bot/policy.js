@@ -128,9 +128,25 @@ export function intent(text, mentionsRepo = false) {
   const review =
     /\b[pm]r\b|(?:풀|머지)\s*리퀘스트|(?:pull|merge)\s*request/i.test(direct) &&
     /검토|리뷰|분석|확인|누락|빠진|찾아|review|check/i.test(direct);
+  const pages = [];
+  if (/개인\s*정보\s*처리\s*방침|\bsafori\.cloud\/privacy\b/iu.test(direct)) pages.push('privacy');
+  if (/이용\s*약관|\bsafori\.cloud\/terms\b/iu.test(direct)) pages.push('terms');
+  const published =
+    pages.length > 0 &&
+    /사포리|\bsafori\b|우리|배포|게시|홈페이지|프로젝트|웹사이트/iu.test(direct) &&
+    !/앱\s*(?:의|에서)?\s*(?:개인|이용)|(?:조회|접속|검색|확인|접근)\s*(?:없이|금지|하지\s*(?:마|말))/u.test(
+      direct,
+    );
   const code =
     mentionsRepo ||
-    /저장소|레포|리포지토리|코드|구현부|소스|파일|구조|로직|백엔드|프론트엔드|\b(?:github|repo|code|feature)\b|\.(?:java|jsx?|tsx?|py|md)\b/iu.test(
+    /저장소|레포|리포지토리|코드|구현부|소스|파일|구조|로직|백엔드|프론트엔드|\b(?:github(?!\s+pages)|repo|code|feature)\b|\.(?:java|jsx?|tsx?|py|md)\b/iu.test(
+      direct,
+    );
+  const project =
+    /(?:우리|현재|이|사포리|safori)\s*(?:프로젝트|서비스|앱|웹|사이트)|(?:최근|방금|이번에)\s*(?:배포|릴리스)한|프로젝트(?:에서|가|의)\s*(?:쓰|사용|어떤|뭘)/iu.test(
+      direct,
+    ) &&
+    /기능|화면|구현|동작|사용|쓰고|기술|스택|연동|흐름|노출|수정|변경|제거|삭제|추가|지원|버그|오류|배포한/iu.test(
       direct,
     );
   const access =
@@ -138,16 +154,19 @@ export function intent(text, mentionsRepo = false) {
     /접근|열람|권한|연결\s*(?:여부|상태)|(?:읽을|볼|조회할)\s*수|접속|access\b/iu.test(direct) &&
     !/분석|원인|구현부|로직|찾아|조사|살펴|검토|설명|버그|수정안|변경안/iu.test(direct);
   const inspect =
-    code &&
-    /검토|분석|확인|찾아|읽어|살펴|설명|보여|봐\s*줘|어떻|어떻게|어디|파악|조사|조회|원인|설계|수정안|변경안|inspect|[?？]/iu.test(
+    (code || project) &&
+    /검토|분석|확인|찾아|읽어|살펴|설명|보여|봐\s*줘|어떻|어떻게|어디|파악|조사|조회|원인|설계|수정안|변경안|가능|수\s*있|알려|inspect|[?？]/iu.test(
       direct,
     );
   let action = 'answer';
   if (write) action = 'change';
   else if (pr || review) action = 'review';
   else if (access) action = 'access';
+  else if (published && !code) action = 'documents';
   else if (inspect) action = 'inspect';
-  return { action, write, publish, noPublish, provider, pr: Number.isSafeInteger(pr) ? pr : 0 };
+  const request = { action, write, publish, noPublish, provider, pr: Number.isSafeInteger(pr) ? pr : 0 };
+  if (action === 'documents') request.pages = pages;
+  return request;
 }
 
 // 저장소나 PR 번호를 되묻고 받은 답에는 읽기 요청만 이어 붙인다
@@ -159,6 +178,7 @@ export function plan(text, task, request) {
   return {
     ...request,
     action: previous.action,
+    ...(previous.action === 'inspect' && { inspection: previous.inspection ?? task.history.at(-1)?.request }),
     suggestOnly: previous.suggestOnly,
     provider: request.provider || previous.provider,
     pr: previous.action === 'review' && Number.isSafeInteger(number) && number > 0 ? number : previous.pr,

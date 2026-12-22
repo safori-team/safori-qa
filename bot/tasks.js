@@ -1,4 +1,5 @@
 import { isCloudflareCheck } from './cloudflare.js';
+import { answerDocuments } from './documents.js';
 import { monitoringScope, monitoringTargets } from './monitoring.js';
 import { httpMinutes, httpRequest, normalizeHttpTerms } from './tempo.js';
 import { command, delivery, intent, plan, scrub } from './policy.js';
@@ -38,6 +39,7 @@ function showTyping(discord, threadId, signal) {
 const progress = {
   access: '저장소 접근 확인 중',
   answer: '답변 작성 중',
+  documents: '홈페이지 공개 문서 확인 중',
   review: 'PR 검토 중',
   inspect: '코드 확인 중',
   change: '변경안 준비 중',
@@ -193,15 +195,17 @@ export function createTasks({
     if (sameActor) data.ongoingRequest = current.text;
     if (job.previousAnswer) data.history = [job.previousAnswer];
     job.provider = models.select(request.provider || (sameActor && current.provider));
-    const result = await models.execute(
-      job.provider,
-      '현재 질문에 바로 답한다. 저장소, 외부 서비스, 다른 작업에 접근하거나 변경했다고 주장하지 않는다.',
-      data,
-      signal,
-      (steer) => {
+    const execute = (prompt, input) =>
+      models.execute(job.provider, prompt, input, signal, (steer) => {
         job.steer = steer;
-      },
-    );
+      });
+    const result =
+      request.action === 'documents'
+        ? await answerDocuments(request.pages, data, signal, execute)
+        : await execute(
+            '현재 질문에 바로 답한다. 저장소, 외부 서비스, 다른 작업에 접근하거나 변경했다고 주장하지 않는다.',
+            data,
+          );
     signal.throwIfAborted();
     if (!result?.trim()) throw new Error('empty answer');
     const answer = scrub(result).slice(0, 1850);
@@ -235,7 +239,11 @@ export function createTasks({
       if (task?.waiting && task.waiting !== event.actor)
         return event.mentioned ? await answerNow(event, job) : undefined;
       if (task?.state === 'done') return reply('종료된 작업입니다\n새 스레드에서 시작해 주세요');
-      if (task?.state === 'handoff' && event.mentioned && job.request.action === 'answer')
+      if (
+        task?.state === 'handoff' &&
+        event.mentioned &&
+        ['answer', 'documents'].includes(job.request.action)
+      )
         return await answerNow(event, job);
       if (stopped(task) || task?.state === 'handoff') return reply(status(task));
       if (event.auto && task?.incident?.recovered) return;
@@ -256,23 +264,27 @@ export function createTasks({
       if (decision.action !== 'access') decision.provider = models.select(decision.provider);
       job.provider = decision.provider;
       const needsRepo =
-        decision.action !== 'answer' || task?.pr || task?.reviewNumber || task?.repo || job.mentionsRepo;
+        !['answer', 'documents'].includes(decision.action) ||
+        task?.pr ||
+        task?.reviewNumber ||
+        task?.repo ||
+        job.mentionsRepo;
       stage = 'GitHub 저장소 확인';
       const selected =
-        repositories && needsRepo
-          ? await repositories.select(text, task, event, decision.action)
-          : repo;
+        repositories && needsRepo ? await repositories.select(text, task, event, decision.action) : repo;
       signal.throwIfAborted();
       task ??= { thread, owner: event.actor, version: 0, history: [], state: 'ready' };
       if (selected) task.repo = selected;
-      let question;
-      if (repositories && needsRepo && !task.repo) {
-        question = change
+      async function askRepository() {
+        const message = change
           ? '저장소 이름과 함께 수정 요청을 다시 적어 주세요'
           : '어느 저장소인가요? 저장소 이름이나 GitHub 링크를 적어 주세요';
         const choices = await repositories.choices?.(event);
-        if (choices?.length) question += '\n공개 저장소 · ' + choices.join(', ');
-      } else if (decision.action === 'review' && !decision.pr && !task.pr && !task.reviewNumber)
+        return choices?.length ? message + '\n공개 저장소 · ' + choices.join(', ') : message;
+      }
+      let question;
+      if (repositories && needsRepo && !task.repo) question = await askRepository();
+      else if (decision.action === 'review' && !decision.pr && !task.pr && !task.reviewNumber)
         question = '검토할 PR 번호를 알려 주세요';
       const record = (detail) => store.record(thread, { version: task.version, event: event.id, ...detail });
       function checkpoint() {
@@ -323,6 +335,7 @@ export function createTasks({
         result = await work({
           task,
           decision,
+          canAskRepository: !!(repositories && !task.repo && decision.action === 'answer' && !event.auto),
           canWrite: !!(event.writer && responsible),
           privateThread: event.privateThread,
           request: text,
@@ -348,6 +361,10 @@ export function createTasks({
             job.steer = steer;
           },
         });
+        if (result?.needsRepository && repositories && !task.repo && decision.action === 'answer') {
+          decision = { ...decision, action: 'inspect', write: false, publish: false };
+          result = { question: await askRepository() };
+        }
         if (result?.question) {
           task.waiting = event.auto ? null : event.actor;
           task.state = event.auto ? 'handoff' : 'waiting';
@@ -475,6 +492,7 @@ export function createTasks({
         !event.memberOnly &&
         (mentionsRepo || /원인|대조|연관|교차|근거|비교|수정안|조사|관련\s*코드/iu.test(text));
       if (
+        request.action !== 'documents' &&
         readCloudflare &&
         isCloudflareCheck(text) &&
         !/(?:하지\s*마|하지\s*말|제외|빼고|금지)/u.test(text)
@@ -502,7 +520,7 @@ export function createTasks({
         };
       }
     }
-    if (!read && event.memberOnly && request.action !== 'answer')
+    if (!read && event.memberOnly && !['answer', 'documents'].includes(request.action))
       return reply(
         '저장소 작업은 등록된 사용자만 요청할 수 있습니다\n일반 질문이나 Grafana·Sentry 조회를 요청해 주세요',
       );

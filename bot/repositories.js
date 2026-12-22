@@ -121,7 +121,7 @@ export function registry(env, models, load = discover) {
         env.PUBLIC_REPOS_ONLY === 'true'
       )
         throw new Error('private repo');
-      if (!['access', 'answer', 'inspect', 'review'].includes(action))
+      if (!['access', 'answer', 'documents', 'inspect', 'review'].includes(action))
         throw new Error('private read only');
     }
     return selected?.full;
@@ -147,19 +147,22 @@ export function registry(env, models, load = discover) {
       .slice(0, 8)
       .map((item) => item.name);
   }
-  async function target(repo) {
+  async function target(repo, action) {
     const item = (await list()).find((r) => r.full === repo);
     if (!item) throw new Error('unknown repo');
     const cfg = profiles[repo] ?? {};
     const base = cfg.base ?? item.base;
     if (!safeBranch.test(base)) throw new Error('invalid base');
+    const website = !item.private && lower(repo) === 'safori-team/safori-web';
+    const readPages = website && ['access', 'inspect'].includes(action);
     const options = {
       ...env,
       TASK_REPOSITORY: repo,
       TASK_BASE: base,
       TASK_PATHS:
         cfg.paths?.join(',') ??
-        'src/,apps/,shared/,test/,tests/,web/,bot/,features/,entities/,widgets/,docs/',
+        'src/,apps/,shared/,test/,tests/,web/,bot/,features/,entities/,widgets/,docs/' +
+          (readPages ? ',app/privacy/,app/terms/' : ''),
       TASK_MIRROR: cfg.mirror,
       TASK_TEST_IMAGE: cfg.image,
     };
@@ -174,7 +177,10 @@ export function registry(env, models, load = discover) {
     return { git, verify, publishEnabled, privateRepo: !!item.private };
   }
   async function work(job) {
-    const options = job.task.repo ? await target(job.task.repo) : {};
+    const options =
+      job.task.repo && job.decision.action !== 'documents'
+        ? await target(job.task.repo, job.decision.action)
+        : {};
     if (options.privateRepo && !job.privateThread) {
       if (job.decision.action === 'change') throw new Error('private read only');
       return createWorker({ models, git: options.git })({ ...job, canWrite: false });

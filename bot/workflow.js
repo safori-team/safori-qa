@@ -49,6 +49,7 @@ export async function runWorkflow({
   requested = [],
   task,
   git,
+  canAskRepository = false,
   signal,
   action,
   onSteer,
@@ -64,6 +65,7 @@ export async function runWorkflow({
   const used = new Set();
   const tools = new Map();
   let snapshot, listing;
+  let retryInspection = false;
 
   async function snapshotForTask() {
     if (!snapshot) {
@@ -171,12 +173,29 @@ export async function runWorkflow({
           }));
     const instructions = [
       '요청의 목표에 필요한 조회만 선택하고 각 결과를 보고 다음 행동을 결정한다',
-      '추가 자료가 필요하면 서버에 조회를 요청한다',
+      'tools는 서버에 보낼 JSON 요청 목록이다. 직접 도구를 실행하지 않고 필요한 자료를 서버에 요청한다',
       '조회 요청 시 tools 목록의 tool 이름과 필요한 매개변수만 담은 JSON 객체 하나를 출력한다',
       'observed는 조회한 요약이고 sources는 읽은 코드이며 skipped 항목은 다시 요청하지 않는다',
       '외부 서비스의 조회 범위와 누락을 명시하고 알림 부재로 정상이나 복구를 단정하지 않는다',
       '모르는 내용은 추측하지 않으며 PR 발행과 테스트는 서버만 수행한다',
     ];
+    if (action === 'answer') {
+      instructions.push(
+        '실제 프로젝트 상태나 변경 가능성은 확인한 근거로만 답한다. 가상의 예시로 대신하지 않는다',
+      );
+      if (canAskRepository)
+        instructions.push(
+          '프로젝트 확인에 코드가 필요하면 원문을 요구하지 말고 {"needsRepository":true}만 반환한다',
+        );
+      else if (git)
+        instructions.push(
+          '현재 구현에 대한 질문이면 먼저 feature.find와 feature.read로 관련 파일을 확인한다',
+        );
+    }
+    if (retryInspection && !hasSource && available.length)
+      instructions.push(
+        '아직 소스를 확인하지 않았다. 사용자에게 원문을 요청하기 전에 files에서 관련 경로를 골라 조회한다',
+      );
     if (!available.length) instructions.push('추가 조회 없이 지금까지의 결과로 마무리한다');
     if (requiresCode && !hasSource) {
       instructions.push(
@@ -214,6 +233,28 @@ export async function runWorkflow({
     );
     signal.throwIfAborted();
     const call = response(raw);
+    if (
+      canAskRepository &&
+      action === 'answer' &&
+      call.needsRepository === true &&
+      Object.keys(call).length === 1
+    )
+      return { needsRepository: true };
+    if (
+      action === 'inspect' &&
+      !attempted.size &&
+      Object.keys(call).length === 1 &&
+      (typeof call.answer === 'string' || typeof call.question === 'string')
+    ) {
+      if (retryInspection || step === maxSteps)
+        return {
+          question:
+            git.repo +
+            '의 허용된 파일 목록에서 대상을 특정하지 못했습니다. 기능 이름이나 경로를 알려 주세요.',
+        };
+      retryInspection = true;
+      continue;
+    }
     if (typeof call.question === 'string' && call.question.trim() && Object.keys(call).length === 1)
       return { question: scrub(call.question).slice(0, 500) };
     if ('tool' in call) {

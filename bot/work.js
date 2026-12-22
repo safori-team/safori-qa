@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { allowed } from './github.js';
+import { answerDocuments } from './documents.js';
 import { runWorkflow } from './workflow.js';
 import { scrub } from './policy.js';
 
@@ -35,6 +36,7 @@ export function createWorker({ models, git, verify, publishEnabled }) {
   return async ({
     task,
     decision,
+    canAskRepository,
     canWrite,
     request,
     additions,
@@ -48,8 +50,12 @@ export function createWorker({ models, git, verify, publishEnabled }) {
   }) => {
     const { provider, action } = decision;
     const exec = (prompt, data, steer) => models.execute(provider, prompt, data, signal, steer);
+    if (action === 'documents') {
+      const input = { request, additions, history: task.history };
+      return answerDocuments(decision.pages, input, signal, (prompt, data) => exec(prompt, data, onSteer));
+    }
     const data = {
-      request,
+      request: decision.inspection ? decision.inspection + '\n추가 답변 · ' + request : request,
       additions,
       history: task.history,
       incident: task.incident?.evidence,
@@ -89,13 +95,14 @@ export function createWorker({ models, git, verify, publishEnabled }) {
       requested,
       task,
       git,
+      canAskRepository,
       signal,
       action: review ? 'review' : action,
       onSteer,
       phase,
       suggestOnly: decision.suggestOnly || (action === 'change' && !verify),
     });
-    if (output.question) return output;
+    if (output.question || output.needsRepository) return output;
     if (review) {
       const pr = data.pr;
       return (
