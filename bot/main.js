@@ -41,6 +41,11 @@ if (publishEnabled && !repositories && (!git || !verify)) throw new Error('missi
 const work = repositories?.work ?? createWorker({ models, git, verify, publishEnabled });
 let root;
 const discord = {
+  async typing(id, signal) {
+    const thread = await client.channels.fetch(id);
+    if (!signal.aborted && thread?.isThread() && thread.parentId === config.channel)
+      await thread.sendTyping();
+  },
   async start(id) {
     const message = await root.messages.fetch(id);
     const thread = message.thread ?? (await message.startThread({ name: 'QA 작업 ' + id.slice(-6) }));
@@ -76,6 +81,7 @@ const tasks = createTasks({
   work,
   repo: git?.repo,
   repositories,
+  openaiLabel: env.OPENAI_MODE === 'codex' ? 'Codex' : 'OpenAI',
   autoFix: env.AUTO_FIX === 'true',
 });
 client.once(Events.ClientReady, async () => {

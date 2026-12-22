@@ -1,5 +1,44 @@
 import { command, intent, scrub } from './policy.js';
 
+// Discord 입력 표시는 10초 뒤 사라진다. 중간 안내를 보낸 직후에도 다시 표시한다.
+const typingRefreshMs = 8000;
+function showTyping(discord, threadId, signal) {
+  let timer;
+  let pending = false;
+  const pulse = async () => {
+    const id = threadId();
+    if (!id || !discord.typing || signal.aborted || pending) return;
+    pending = true;
+    try {
+      await discord.typing(id, signal);
+    } catch {
+      // 상태 표시 권한이나 네트워크 지연이 작업을 중단시키면 안 된다.
+    } finally {
+      pending = false;
+    }
+  };
+  const stop = () => {
+    clearInterval(timer);
+    signal.removeEventListener('abort', stop);
+  };
+  const restart = () => {
+    if (signal.aborted || !discord.typing) return;
+    clearInterval(timer);
+    void pulse();
+    timer = setInterval(pulse, typingRefreshMs);
+    timer.unref?.();
+  };
+  signal.addEventListener('abort', stop, { once: true });
+  restart();
+  return { stop, restart };
+}
+const progress = {
+  answer: '답변 작성 중',
+  review: 'PR 검토 중',
+  inspect: '코드 확인 중',
+  change: '변경안 준비 중',
+};
+
 function status(task) {
   return [task.state, task.reason, task.pr?.url, task.pending && '발행 확인 필요']
     .filter(Boolean)
@@ -7,7 +46,16 @@ function status(task) {
 }
 const stopped = (task) => task?.state === 'stopped' || task?.state === 'done';
 
-export function createTasks({ store, discord, models, work, repo, repositories, autoFix = false }) {
+export function createTasks({
+  store,
+  discord,
+  models,
+  work,
+  repo,
+  repositories,
+  openaiLabel = 'OpenAI',
+  autoFix = false,
+}) {
   const queues = new Map();
   const active = new Map();
   const waiting = new Map();
@@ -73,6 +121,7 @@ export function createTasks({ store, discord, models, work, repo, repositories, 
       reviewNumber: task?.reviewNumber,
       incident: task?.incident?.evidence,
     };
+    const typing = showTyping(discord, () => thread, signal);
     try {
       if (repositories) data.repo = await repositories.select(text, task, event);
       const decision = await models.decide(data, request.provider, signal);
@@ -146,7 +195,9 @@ export function createTasks({ store, discord, models, work, repo, repositories, 
           result = '변경하지 않았습니다. 변경 권한이 있는 담당자가 원하는 수정 범위를 명시해 주세요.';
         } else {
           task.publish = !!(change && (automatic || request.publish || task.pr));
-          await reply('Gemini → ' + decision.provider + ' · ' + decision.reason);
+          const label = decision.provider === 'openai' ? openaiLabel : 'Claude';
+          await reply('Gemini → ' + label + ' · ' + (progress[decision.action] ?? '처리 중') + '…');
+          typing.restart();
           signal.throwIfAborted();
           result = await work({ task, decision, request: text, signal, checkpoint, record });
           task.state = 'ready';
@@ -198,6 +249,8 @@ export function createTasks({ store, discord, models, work, repo, repositories, 
       return reply(
         '처리를 보류했습니다. ' + reason + (task ? ' 확인 후 “재개해 줘”로 다시 열 수 있습니다.' : ''),
       );
+    } finally {
+      typing.stop();
     }
   }
 

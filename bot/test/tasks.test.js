@@ -193,3 +193,72 @@ test('SQLite 재시작 후 중복 요청은 무시하고 진행 중 작업과 �
   next.clean();
   next.close();
 });
+
+test('스레드 입력 표시는 Gemini 판단 전에 시작하고 중간 안내 후 재개해 답변 후 종료한다', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const calls = [];
+  const wait = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const tasks = createTasks({
+    store,
+    openaiLabel: 'Codex',
+    discord: { typing: async (id) => calls.push('typing ' + id), send: async (id, s) => calls.push(s) },
+    models: {
+      decide: async () => {
+        calls.push('decision');
+        return { action: 'answer', provider: 'openai', reason: '테스트' };
+      },
+    },
+    work: async () => {
+      started.resolve();
+      return wait.promise;
+    },
+  });
+  const job = tasks.receive({ id: 'test', thread: 'thread', actor: 'a', text: '답해줘' });
+  await started.promise;
+  assert.deepEqual(calls, ['typing thread', 'decision', 'Gemini → Codex · 답변 작성 중…', 'typing thread']);
+  t.mock.timers.tick(8000);
+  await Promise.resolve();
+  assert.equal(calls.filter((c) => c === 'typing thread').length, 3);
+  wait.resolve('완료');
+  await job;
+  t.mock.timers.tick(16000);
+  assert.equal(calls.at(-1), '완료');
+});
+
+test('입력 표시가 실패해도 판단하며 중단하면 표시 타이머와 늦은 응답을 정리한다', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const started = Promise.withResolvers(),
+    release = Promise.withResolvers();
+  const sent = [];
+  let ticks = 0;
+  const tasks = createTasks({
+    store,
+    discord: {
+      typing: async () => {
+        ticks++;
+        throw new Error('unavailable');
+      },
+      send: (id, s) => sent.push(s),
+    },
+    models: {
+      decide: async () => {
+        started.resolve();
+        return release.promise;
+      },
+    },
+    work: async () => assert.fail(),
+  });
+  const job = tasks.receive({ id: 'first', thread: 't', actor: 'u', text: '분석해줘' });
+  await started.promise;
+  await tasks.receive({ id: 'stop', thread: 't', actor: 'u', text: '중단해줘' });
+  t.mock.timers.tick(16000);
+  assert.equal(ticks, 1);
+  release.resolve({ action: 'answer', provider: 'openai' });
+  await job;
+  assert.deepEqual(sent, ['작업을 중단했습니다.']);
+});
