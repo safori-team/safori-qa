@@ -53,16 +53,32 @@ JS
 touch "$work/config/bot.env"
 cert=/etc/ssl/certs/ca-certificates.crt
 docker network create --internal safori-ci
+# 종료된 봇 백업과 이름이 비슷한 다른 컨테이너를 구분한다
+stale=()
+for stamp in 1700000001 1700000002 1700000003; do
+  stale+=("$(docker run -d --network none --name "safori-ai-before-$stamp" "$TEST_IMAGE" true)")
+done
+unrelated=$(docker run -d --network none --name safori-ai-before-1700000001-copy "$TEST_IMAGE" true)
+docker wait "${stale[@]}" "$unrelated" >/dev/null
+unused=$("$REAL_DOCKER" create --name safori-ai-before-1700000004 "$TEST_IMAGE" true)
 old=$(docker run -d --name safori-ai --network safori-ci --restart unless-stopped \
   --user 1000:1000 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
   -v "$work/config:/config:ro" -v "$work/state:/state" -v "$cert:$cert:ro" \
   "$TEST_IMAGE" node -e 'process.on("SIGTERM", () => process.exit()); setInterval(() => {}, 10000)')
+
+# 같은 이름 규칙의 백업이 실행 중이면 교체와 정리를 시작하지 않는다
+active=$(docker run -d --network none --name safori-ai-before-1700000005 "$TEST_IMAGE" sleep 120)
+if sh "$work/deploy.sh" > "$work/active.log" 2>&1; then exit 1; fi
+grep -Fq '다른 봇 또는 미완료 배포 확인 필요' "$work/active.log"
+[[ "$(docker inspect -f '{{.State.Running}}' "$active")" == true ]]
+docker rm -f "$active"
 
 # 잘못된 설정으로 시작한 새 봇은 제거하고 기존 봇을 복구한다
 if sh "$work/deploy.sh" > "$work/failure.log" 2>&1; then exit 1; fi
 cat "$work/failure.log"
 grep -Fq '새 봇 종료' "$work/failure.log"
 [[ "$(docker inspect -f '{{.Id}} {{.State.Running}}' safori-ai)" == "$old true" ]]
+docker inspect "${stale[@]}" >/dev/null
 
 cat > "$work/config/bot.env" <<'ENV'
 DISCORD_TOKEN=test
@@ -76,5 +92,11 @@ sh "$work/deploy.sh"
 [[ "$(docker inspect -f '{{.State.Status}} {{.Name}}' "$old")" == 'exited /safori-ai-before-'* ]]
 [[ "$(docker inspect -f '{{.State.Running}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.RestartPolicy.Name}} {{.HostConfig.NetworkMode}}' safori-ai)" == 'true true unless-stopped safori-ci' ]]
 test -s "$work/state/tasks.sqlite"
+for id in "${stale[@]}"; do
+  [[ -z "$(docker ps -aq --filter "id=$id")" ]]
+done
+[[ "$(docker inspect -f '{{.State.Status}}' "$unrelated")" == exited ]]
+[[ "$(docker inspect -f '{{.State.Status}}' "$unused")" == created ]]
+docker rm "$unrelated" "$unused"
 docker rm -f safori-ai "$old"
 docker network rm safori-ci
