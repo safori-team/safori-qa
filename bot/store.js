@@ -21,6 +21,12 @@ export function openStore(path) {
     get: (thread) =>
       JSON.parse(db.prepare('SELECT body FROM tasks WHERE thread=?').get(thread)?.body ?? 'null'),
     forget: (id) => db.prepare('DELETE FROM events WHERE id=?').run(id),
+    sentryCount: (since) =>
+      db
+        .prepare(
+          "SELECT count(*) AS total FROM events WHERE id GLOB 'alert:sentry:*:false' AND received >= ?",
+        )
+        .get(since).total,
     published: () =>
       db
         .prepare(

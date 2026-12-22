@@ -14,6 +14,8 @@ QA 콘솔의 Lambda 배포 워크플로와 별도로 봇을 배포한다
 | 봇 멘션 뒤에 입력할 내용 | 동작 |
 | --- | --- |
 | `Grafana 분석해 줘` | 등록된 환경과 경로의 활성 알림을 심각도별로 요약 |
+| `Sentry 오류 확인해 줘` | 최근 5분의 HTTP 5xx와 네트워크 오류를 경로별로 요약 |
+| `Grafana랑 Sentry 접근 가능해?` | 두 API를 함께 조회하고 서비스별로 결과와 설정 누락 또는 오류를 표시 |
 | `로그인 실패 시나리오를 정리해 줘` | 기본 실행기에 질문 전달 |
 | `Claude로 실패 조건을 검토해 줘` | 지정한 실행기에 질문 전달 |
 | `핵심만 세 줄로 정리해 줘` | 같은 작성자의 진행 중인 Codex 답변에 추가 지시 전달 |
@@ -56,7 +58,7 @@ chmod 600 .env
 3. `.env`에 `DISCORD_TOKEN`, `DISCORD_GUILD_ID`, `DISCORD_CHANNEL_ID`를 입력하고 아래 실행기 중 하나 이상을 설정한다
 4. `node --env-file=.env main.js`로 시작한다
    서비스에서 환경변수를 주입하면 `bot/`에서 `npm start`로 실행한다
-5. 채널과 스레드에서 봇을 멘션한 뒤 `Grafana 분석해 줘`를 보내 응답을 확인한다
+5. 채널과 스레드에서 봇을 멘션한 뒤 `Grafana랑 Sentry 접근 가능해?`를 보내 서비스별 응답을 확인한다
 
 `DISCORD_USERS`, `DISCORD_OPERATORS`, `DISCORD_WRITERS`에는 사용자 ID를 쉼표로 구분해 넣는다
 작업 변경 권한이 있는 사람과 운영자는 `DISCORD_USERS`에도 포함한다
@@ -148,10 +150,23 @@ TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","pat
 
 ### 아웃바운드 모니터링
 
-수동 Grafana 조회에는 `GRAFANA_URL`, `GRAFANA_READ_TOKEN`, `ALERT_ENVIRONMENTS`, `ALERT_ROUTES`가 필요하다
-`Grafana 분석해 줘`는 등록된 경로에 해당하는 활성 알림을 P1부터 건수순으로 최대 10개 항목까지 표시한다
-대시보드 전체나 원본 로그를 조회하지 않으며 자동 장애를 생성하거나 복구 처리하지 않는다
-모델이나 저장소가 응답하지 않아도 조회할 수 있다
+지정한 채널과 스레드에서 봇을 멘션하면 모델이나 저장소를 거치지 않고 Grafana와 Sentry를 조회한다
+두 서비스를 함께 요청하면 각 API를 동시에 읽고 한쪽이 실패해도 다른 쪽 결과를 표시한다
+조회 범위는 `ALERT_ENVIRONMENTS`와 `ALERT_ROUTES`에 등록한 환경과 경로로 한정한다
+수동 조회로 장애를 생성하거나 복구 처리하지 않는다
+
+| 서비스 | API 조회용 설정 | Discord에 표시하는 내용 |
+| --- | --- | --- |
+| Grafana | `GRAFANA_URL`, `GRAFANA_READ_TOKEN` | 활성 알림을 P1부터 건수순으로 최대 10개 항목까지 표시 |
+| Sentry | `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_READ_TOKEN` | 최근 5분의 [프로젝트 오류 이벤트](https://docs.sentry.io/api/events/list-a-projects-error-events/) 최대 100건에서 HTTP 5xx와 네트워크 오류를 선별하고 건수순으로 최대 10개 항목까지 표시 |
+
+`GRAFANA_SECRET`과 `SENTRY_SECRET`은 수신한 웹훅의 서명을 검사할 때 사용한다
+Sentry 웹훅을 사용하고 `SENTRY_READ_TOKEN`이 비어 있으면 최근 24시간 동안 봇에 기록된 Sentry 알림 건수를 표시한다
+서명이나 수신 조건을 통과하지 못한 알림은 집계에 포함되지 않으며 같은 이벤트는 한 번만 센다
+기록이 0건이어도 서비스에 오류가 없다는 뜻은 아니다
+[Grafana 서비스 계정](https://grafana.com/docs/grafana/latest/administration/service-accounts/)과 [Sentry 내부 통합](https://docs.sentry.io/api/guides/create-auth-token/)의 읽기 토큰을 서버 설정에 넣고 봇을 다시 시작한다
+조회 성공은 해당 API가 응답했다는 뜻이며 대시보드나 원본 로그에 대한 권한은 별도로 확인한다
+Discord에는 경로 별칭과 집계만 보내고 오류 본문이나 사용자 정보, 추적 ID는 보내지 않는다
 
 운영자 ID와 `ALERT_ENV`, `INCIDENT_REPOSITORY`를 지정해 자동 장애 수신을 구성하면 60초마다 HTTPS로 조회한다
 환경과 경로는 웹훅과 같은 기준으로 선별한다

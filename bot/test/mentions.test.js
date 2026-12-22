@@ -5,7 +5,7 @@ import { createTasks } from '../tasks.js';
 import { openStore } from '../store.js';
 import { createModels } from '../models.js';
 import { createWorker } from '../work.js';
-import { grafanaReader, isGrafanaCheck } from '../monitoring.js';
+import { grafanaReader, monitoringTargets, sentryReader } from '../monitoring.js';
 
 const config = {
   guild: 'g',
@@ -163,6 +163,7 @@ test('일반 멤버가 봇을 멘션해도 작업 이력, 개인 저장소, 변�
     '테스트 수정해 줘',
     'Cloudflare 상태 확인',
     'GRAFANA_READ_TOKEN=private',
+    'SENTRY_READ_TOKEN=private',
   ])
     await send('<@42> ' + text);
   assert.equal(calls.length, 2);
@@ -217,6 +218,49 @@ const alert = (route, severity, environment = 'alpha') => ({
   labels: { environment, route, severity, trace_id: 'a'.repeat(32) },
 });
 
+test('두 서비스의 접근 여부를 물으면 모델을 거치지 않고 요청한 API만 조회한다', async (t) => {
+  const checked = [];
+  const { send, sent, calls, store } = setup(t, {
+    readGrafana: async () => {
+      checked.push('grafana');
+      return 'Grafana 결과';
+    },
+    readSentry: async () => {
+      checked.push('sentry');
+      return 'Sentry 결과';
+    },
+  });
+  for (const query of [
+    'grafana랑 sentry 접근 가능해',
+    '그라파나와 센트리 모두 볼 수 있어?',
+    'Sentry랑 Grafana 같이 분석해 줘',
+    '최근 배포 이후 Grafana랑 Sentry 오류 확인해 줘',
+  ]) {
+    await send('<@42> ' + query);
+    assert.deepEqual(checked.splice(0).sort(), ['grafana', 'sentry']);
+    assert.match(sent.at(-1).text, /Grafana 결과/);
+    assert.match(sent.at(-1).text, /Sentry 결과/);
+  }
+  await send('<@42> Sentry 분석해줘', { channel: root });
+  assert.equal(sent.at(-1).root, true);
+  assert.equal(sent.at(-1).text, 'Sentry 결과');
+  await send('<@!42> 센트리도 확인해 줘', { author: { id: '1' } });
+  assert.deepEqual(checked.splice(0), ['sentry', 'sentry']);
+  assert.equal(calls.length, 0);
+  assert.equal(store.get('t'), null);
+  for (const text of [
+    'Sentry 오류 확인 코드 검토해 줘',
+    'Grafana와 Sentry 설정 변경해 줘',
+    'Sentry 연동 방법 알려 줘',
+    'Sentry 접근하지 마',
+    'SENTRY_READ_TOKEN=private',
+    '@safori ai Sentry 분석해 줘',
+  ])
+    await send(text.startsWith('@') ? text : '<@42> ' + text);
+  assert.deepEqual(checked, []);
+  assert.doesNotMatch(JSON.stringify(calls), /private/);
+});
+
 test('Grafana 분석은 보류 상태에서도 지정된 활성 알림만 읽고 모델과 GitHub, Cloudflare를 거치지 않는다', async (t) => {
   const urls = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -257,7 +301,7 @@ test('Grafana 분석은 보류 상태에서도 지정된 활성 알림만 읽고
   }
   assert.equal(calls.length, 0);
   assert.deepEqual(store.get('t'), original);
-  assert.equal(isGrafanaCheck('Grafana 알람 설정을 수정하고 확인해 줘'), false);
+  assert.deepEqual(monitoringTargets('Grafana 알람 설정을 수정하고 확인해 줘'), []);
 });
 
 test('Grafana 조회 설정 누락과 인증 오류, 시간 초과, 알림 없음이 각각 구분된다', async (t) => {
@@ -280,6 +324,140 @@ test('Grafana 조회 설정 누락과 인증 오류, 시간 초과, 알림 없�
     assert.match(result, pattern);
     assert.doesNotMatch(result, /secret|private/);
   }
+});
+
+const monitoringEnv = {
+  ...env,
+  SENTRY_ORG: 'example',
+  SENTRY_PROJECT: 'app',
+  SENTRY_READ_TOKEN: 'sentry-secret',
+};
+
+function sentryEvent(eventID, http_status, endpoint = 'GET /path', environment = 'alpha') {
+  return {
+    eventID,
+    message: 'private',
+    contexts: { trace: { trace_id: 'a'.repeat(32) } },
+    tags: Object.entries({ environment, endpoint, http_status }).map(([key, value]) => ({ key, value })),
+  };
+}
+
+test('Sentry 조회는 등록된 환경과 경로의 고유한 5xx와 네트워크 오류 건수만 표시한다', async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url: new URL(url), options });
+    return Response.json([
+      sentryEvent('id-1', '500'),
+      sentryEvent('id-1', '500'),
+      sentryEvent('id-2', '503'),
+      sentryEvent('id-3', 'network_error', 'GET /other', 'user-dev'),
+      sentryEvent('id-4', '404'),
+      sentryEvent('id-5', '500', 'GET /path', 'prod'),
+      sentryEvent('id-6', '503', 'GET /unknown'),
+      { eventID: 'id-7', message: 'private' },
+    ]);
+  });
+  const { send, sent, calls, store } = setup(t, {
+    readSentry: sentryReader(monitoringEnv),
+    repositories: { select: () => assert.fail('GitHub 접근') },
+  });
+  await send('<@42> Sentry 오류 분석해 줘 https://untrusted.invalid');
+  assert.equal(requests.length, 1);
+  const [{ url, options }] = requests;
+  assert.equal(url.origin + url.pathname, 'https://sentry.io/api/0/projects/example/app/events/');
+  assert.equal(url.searchParams.get('statsPeriod'), '5m');
+  assert.equal(url.searchParams.get('per_page'), '100');
+  assert.deepEqual(url.searchParams.getAll('environment'), ['alpha', 'user-dev']);
+  assert.equal(options.headers.authorization, 'Bearer sentry-secret');
+  assert.equal(options.redirect, 'error');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /Sentry 조회 성공.*최근 5분/);
+  assert.match(sent[0].text, /HTTP 5xx 2건, 네트워크 오류 1건/);
+  assert.match(sent[0].text, /HTTP 5xx · weekly · 2건\n네트워크 · login · 1건/);
+  assert.doesNotMatch(sent[0].text, /private|secret|GET |id-|prod|untrusted|a{32}/);
+  assert.deepEqual(calls, []);
+  assert.equal(store.get('t'), null);
+});
+
+test('Sentry 토큰이 없거나 한 API만 실패해도 다른 조회 결과가 남는다', async (t) => {
+  const requests = [];
+  let grafanaStatus = 200,
+    sentryStatus = 403;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const host = new URL(url).hostname;
+    requests.push(host);
+    const status = host === 'sentry.io' ? sentryStatus : grafanaStatus;
+    return status === 200 ? Response.json([]) : new Response('private', { status });
+  });
+  for (const token of ['', 'secret']) {
+    const { send, sent, calls } = setup(t, {
+      readGrafana: grafanaReader(env),
+      readSentry: sentryReader({ ...monitoringEnv, SENTRY_READ_TOKEN: token }),
+    });
+    await send('<@42> grafana랑 sentry 접근 가능해');
+    assert.match(sent[0].text, /Grafana 조회 성공.*활성 알림이 없습니다/);
+    assert.match(sent[0].text, token ? /Sentry.*권한.*403/ : /Sentry.*SENTRY_READ_TOKEN/);
+    assert.equal(requests.splice(0).length, token ? 2 : 1);
+    if (token) {
+      grafanaStatus = 401;
+      sentryStatus = 200;
+      await send('<@42> 그라파나 센트리 같이 봐 줘');
+      assert.match(sent[1].text, /Grafana.*401/);
+      assert.match(sent[1].text, /Sentry 조회 성공/);
+    }
+    assert.doesNotMatch(JSON.stringify(sent), /private|secret/);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test('두 API를 병렬로 읽고 긴 경로가 많아도 한 메시지에 두 집계가 들어간다', async (t) => {
+  const routes = Array.from({ length: 15 }, (_, i) => 'GET /path/' + i);
+  const mapping = Object.fromEntries(routes.map((path, i) => [path, String(i).padStart(80, '가')]));
+  const config = { ...monitoringEnv, ALERT_ROUTES: JSON.stringify(mapping) };
+  const complete = Promise.withResolvers();
+  const hosts = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const host = new URL(url).hostname;
+    hosts.push(host);
+    await complete.promise;
+    return Response.json(
+      routes.map((path) => (host === 'sentry.io' ? sentryEvent(path, '502', path) : alert(path, 'P1'))),
+    );
+  });
+  const { send, sent } = setup(t, {
+    readGrafana: grafanaReader(config),
+    readSentry: sentryReader(config),
+  });
+  const pending = send('<@42> Grafana Sentry 상태 알려줘');
+  assert.deepEqual(hosts.sort(), ['example.grafana.net', 'sentry.io']);
+  complete.resolve();
+  await pending;
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].text.length <= 2000);
+  assert.match(sent[0].text, /활성 알림 15건/);
+  assert.match(sent[0].text, /HTTP 5xx 15건/);
+  assert.equal(sent[0].text.match(/외 \d+개 항목/g).length, 2);
+});
+
+test('Sentry 조회 취소와 설정 누락, 응답 오류를 구분하고 원문을 전달하지 않는다', async (t) => {
+  const read = sentryReader(monitoringEnv);
+  const results = [401, 404, 429, 502, 'timeout', 'invalid', 'abort'];
+  const request = t.mock.method(globalThis, 'fetch', async (_, { signal }) => {
+    signal.throwIfAborted();
+    const status = results.shift();
+    if (status === 'timeout') throw new DOMException('private', 'TimeoutError');
+    if (status === 'invalid') return Response.json({ message: 'private' });
+    return new Response('private', { status });
+  });
+  assert.match(await sentryReader({ ...monitoringEnv, SENTRY_PROJECT: '' })(), /SENTRY_PROJECT/);
+  assert.match(await sentryReader({ ...monitoringEnv, ALERT_ROUTES: '' })(), /환경과 경로/);
+  assert.equal(request.mock.callCount(), 0);
+  for (const pattern of [/권한.*401/, /HTTP 404/, /HTTP 429/, /HTTP 502/, /10초/, /응답/]) {
+    const result = await read();
+    assert.match(result, pattern);
+    assert.doesNotMatch(result, /private|secret/);
+  }
+  await assert.rejects(read(AbortSignal.abort()), { name: 'AbortError' });
 });
 
 test('모델 API 오류는 서비스와 상태 코드만 표시하고 일반 질문은 바로 다시 시도할 수 있다', async (t) => {

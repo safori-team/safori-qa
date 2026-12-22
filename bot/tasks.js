@@ -1,5 +1,5 @@
 import { isCloudflareCheck } from './cloudflare.js';
-import { isGrafanaCheck } from './monitoring.js';
+import { monitoringTargets } from './monitoring.js';
 import { command, delivery, intent, plan, scrub } from './policy.js';
 
 // Discord 입력 표시는 10초 뒤 사라진다. 중간 안내를 보낸 직후에도 다시 표시한다.
@@ -106,10 +106,12 @@ export function createTasks({
   repositories,
   readCloudflare,
   readGrafana,
+  readSentry,
   openaiLabel = 'OpenAI',
   autoFix = false,
 }) {
   const sessions = new Map();
+  const readers = { grafana: readGrafana, sentry: readSentry };
 
   function cancel(key) {
     const session = sessions.get(key);
@@ -374,8 +376,12 @@ export function createTasks({
 
     let read;
     if (!event.auto) {
-      if (readGrafana && isGrafanaCheck(text)) read = readGrafana;
-      else if (readCloudflare && isCloudflareCheck(text)) {
+      const checks = monitoringTargets(text)
+        .map((name) => readers[name])
+        .filter(Boolean);
+      if (checks.length) {
+        read = async (signal) => (await Promise.all(checks.map((check) => check(signal)))).join('\n\n');
+      } else if (readCloudflare && isCloudflareCheck(text)) {
         if (!event.operator) return reply('Cloudflare 조회에는 운영자 권한이 필요합니다');
         read = readCloudflare;
       }
@@ -383,7 +389,7 @@ export function createTasks({
     const request = intent(text);
     if (!read && event.memberOnly && request.action !== 'answer')
       return reply(
-        '저장소 작업은 등록된 사용자만 요청할 수 있습니다\n일반 질문이나 Grafana 조회를 요청해 주세요',
+        '저장소 작업은 등록된 사용자만 요청할 수 있습니다\n일반 질문이나 Grafana·Sentry 조회를 요청해 주세요',
       );
     const controller = new AbortController();
     const job = {

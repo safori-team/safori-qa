@@ -49,16 +49,73 @@ function activeAlerts(env) {
   };
 }
 
-export function isGrafanaCheck(text) {
-  return (
-    /(?:\bgrafana\b|그라파나)/iu.test(text) &&
-    /분석|상태|확인|점검|조회|알[림람려]|요약|이상|장애|에러|오류|어때|봐\s*줘|보여|분류|analy[sz]e|alerts?|check|status|[?？]/iu.test(
-      text,
-    ) &&
-    !/변경|삭제|수정|추가|등록|생성|배포|재시작|설정해|구현|코드|파일|\b(?:pr|add|update|delete|create|remove)\b/iu.test(
+function sentryEvents(env) {
+  const org = encodeURIComponent(env.SENTRY_ORG);
+  const project = encodeURIComponent(env.SENTRY_PROJECT);
+  const url = new URL('https://sentry.io/api/0/projects/' + org + '/' + project + '/events/');
+  url.searchParams.set('statsPeriod', '5m');
+  url.searchParams.set('per_page', '100');
+  for (const value of env.ALERT_ENVIRONMENTS.split(',')) url.searchParams.append('environment', value);
+  return async (signal) => {
+    const rows = await read(url, env.SENTRY_READ_TOKEN, signal);
+    const events = new Map();
+    for (const row of rows.slice(0, 100)) {
+      if (!row?.eventID || !Array.isArray(row.tags) || events.has(row.eventID)) continue;
+      const tags = Object.fromEntries(
+        row.tags.filter((t) => t && typeof t.key === 'string').map((t) => [t.key, t.value]),
+      );
+      const event = { event_id: row.eventID, tags, contexts: { trace: row.contexts?.trace } };
+      const [alert] = normalize('sentry', { data: { event } }, env);
+      if (alert) events.set(row.eventID, { alert, network: tags.http_status === 'network_error' });
+    }
+    return [...events.values()];
+  };
+}
+
+export function monitoringTargets(text) {
+  const targets = [];
+  if (/\bgrafana\b|그라파나/iu.test(text)) targets.push('grafana');
+  if (/\bsentry\b|[센샌]트리/iu.test(text)) targets.push('sentry');
+  if (!targets.length) return [];
+  if (
+    /변경|삭제|수정|추가|등록|생성|배포(?!\s*(?:이?후|이?전|이래))|재시작|설정해|구현|코드|파일|방법|사용법|하지\s*마|하지\s*말|지\s*말고|금지|\b(?:pr|add|update|delete|create|remove)\b/iu.test(
       text,
     )
-  );
+  )
+    return [];
+  const lookup =
+    /분석|상태|확인|점검|조회|접근|접속|연결|권한|볼\s*수|알[림람려]|요약|이상|장애|에러|오류|어때|봐\s*줘|보여|분류|로그|이슈|analy[sz]e|alerts?|check|access|status|errors?|issues?|[?？]/iu;
+  return lookup.test(text) ? targets : [];
+}
+
+function routeName(route) {
+  return typeof route === 'string' && /^[\w가-힣./ -]{1,80}$/u.test(route) ? route : '기타';
+}
+
+// 두 서비스 결과를 한 메시지에 보내도록 각 목록은 항목 단위로 길이를 제한한다
+function rankedLines(counts, compare) {
+  const ranked = [...counts].sort(compare);
+  const lines = [];
+  let remaining = 800;
+  for (const [key, count] of ranked.slice(0, 10)) {
+    const line = key + ' · ' + count + '건';
+    if (line.length > remaining) break;
+    lines.push(line);
+    remaining -= line.length + 1;
+  }
+  if (ranked.length > lines.length) lines.push('외 ' + (ranked.length - lines.length) + '개 항목');
+  return lines;
+}
+
+function queryFailure(service, error, signal) {
+  if (signal?.aborted) throw error;
+  if (/^HTTP (401|403)$/.test(error.message)) {
+    const scope = service === 'Sentry' ? '프로젝트 읽기 권한' : '알림 읽기 권한';
+    return service + ' 인증 또는 ' + scope + '을 확인해 주세요 (' + error.message + ')';
+  }
+  if (/^HTTP \d{3}$/.test(error.message)) return service + ' 조회 실패 (' + error.message + ')';
+  if (error.name === 'TimeoutError') return service + ' 응답 시간 초과 (10초)';
+  return service + '에 연결하지 못했거나 응답을 읽을 수 없습니다';
 }
 
 // 수동 조회는 자동 장애 처리와 같은 필터만 사용하고 장애 생성이나 복구 처리는 하지 않는다
@@ -72,32 +129,67 @@ export function grafanaReader(env) {
     try {
       const rows = await alerts(signal);
       if (!rows.length)
-        return 'Grafana · 등록된 환경과 경로에 활성 알림이 없습니다\n알림이 없다는 사실만으로 복구 여부를 판단할 수 없습니다';
+        return 'Grafana 조회 성공 · 등록된 환경과 경로에 활성 알림이 없습니다\n알림이 없다는 사실만으로 복구 여부를 판단할 수 없습니다';
       const counts = new Map();
       for (const { route, level } of rows) {
-        const name = /^[\w가-힣./ -]{1,80}$/u.test(route) ? route : '기타';
-        const key = level + ' · ' + name;
+        const key = level + ' · ' + routeName(route);
         counts.set(key, (counts.get(key) ?? 0) + 1);
       }
-      const ranked = [...counts].sort(
-        ([a, n], [b, m]) => a.slice(0, 2).localeCompare(b.slice(0, 2)) || m - n,
-      );
       const p1 = rows.filter((row) => row.level === 'P1').length;
       return [
-        'Grafana · 활성 알림 ' + rows.length + '건 (P1 ' + p1 + '건, P2 ' + (rows.length - p1) + '건)',
-        ...ranked.slice(0, 10).map(([key, count]) => key + ' · ' + count + '건'),
-        ...(ranked.length > 10 ? ['외 ' + (ranked.length - 10) + '개 항목'] : []),
+        `Grafana 조회 성공 · 활성 알림 ${rows.length}건 (P1 ${p1}건, P2 ${rows.length - p1}건)`,
+        ...rankedLines(counts, ([a, n], [b, m]) => a.slice(0, 2).localeCompare(b.slice(0, 2)) || m - n),
         p1
           ? 'P1 경로의 오류율과 최근 배포를 먼저 확인해 주세요'
           : '알림이 집중된 경로의 지연 시간과 오류율을 확인해 주세요',
       ].join('\n');
     } catch (error) {
-      if (signal?.aborted) throw error;
-      if (/^HTTP (401|403)$/.test(error.message))
-        return 'Grafana 인증 또는 알림 읽기 권한을 확인해 주세요 (' + error.message + ')';
-      if (/^HTTP \d{3}$/.test(error.message)) return 'Grafana 알림 조회 실패 (' + error.message + ')';
-      if (error.name === 'TimeoutError') return 'Grafana가 10초 안에 응답하지 않았습니다';
-      return 'Grafana에 연결하지 못했거나 알림 응답을 읽을 수 없습니다';
+      return queryFailure('Grafana', error, signal);
+    }
+  };
+}
+
+export function sentryReader(env, store) {
+  if (!env.SENTRY_READ_TOKEN) {
+    const missing = 'Sentry API 직접 조회에는 서버의 SENTRY_READ_TOKEN 설정이 필요합니다';
+    if (!env.SENTRY_SECRET || !store) return async () => missing;
+    if (!env.ALERT_PORT) return async () => 'Sentry 웹훅 수신이 꺼져 있습니다\n' + missing;
+    // 수신 설정만으로는 웹훅 도착 여부를 알 수 없으므로 봇에 남은 기록만 집계한다
+    return async () => {
+      const count = store.sentryCount(Date.now() - 86400000);
+      return [
+        `Sentry · 최근 24시간 동안 봇에 기록된 알림 ${count}건`,
+        count
+          ? '환경과 경로 필터를 통과한 HTTP 5xx 및 네트워크 오류 알림 기준입니다'
+          : '기록이 없어 실제 오류 여부는 알 수 없습니다\n웹훅 전달 내역과 수신 조건을 확인해 주세요',
+        missing,
+      ].join('\n');
+    };
+  }
+  if (!env.SENTRY_ORG || !env.SENTRY_PROJECT)
+    return async () => 'Sentry 조회 대상 SENTRY_ORG와 SENTRY_PROJECT 설정을 확인해 주세요';
+  if (!env.ALERT_ROUTES || !env.ALERT_ENVIRONMENTS)
+    return async () => 'Sentry 조회 대상 환경과 경로를 설정해 주세요';
+  const events = sentryEvents(env);
+  return async (signal) => {
+    try {
+      const rows = await events(signal);
+      const scope = 'Sentry 조회 성공 · 최근 5분의 오류 이벤트 최대 100건 기준';
+      if (!rows.length) return scope + '\n등록된 환경과 경로에 HTTP 5xx 또는 네트워크 오류가 없습니다';
+      const counts = new Map();
+      let networkErrors = 0;
+      for (const { alert, network } of rows) {
+        if (network) networkErrors++;
+        const key = (network ? '네트워크' : 'HTTP 5xx') + ' · ' + routeName(alert.route);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      return [
+        scope,
+        `HTTP 5xx ${rows.length - networkErrors}건, 네트워크 오류 ${networkErrors}건`,
+        ...rankedLines(counts, ([, a], [, b]) => b - a),
+      ].join('\n');
+    } catch (error) {
+      return queryFailure('Sentry', error, signal);
     }
   };
 }
@@ -105,32 +197,12 @@ export function grafanaReader(env) {
 export function monitoring(env, receive) {
   const sources = [];
   if (env.SENTRY_READ_TOKEN) {
-    const url = new URL(
-      'https://sentry.io/api/0/projects/' +
-        encodeURIComponent(env.SENTRY_ORG) +
-        '/' +
-        encodeURIComponent(env.SENTRY_PROJECT) +
-        '/events/',
-    );
-    url.searchParams.set('statsPeriod', '5m');
-    url.searchParams.set('per_page', '100');
-    for (const value of env.ALERT_ENVIRONMENTS.split(',')) url.searchParams.append('environment', value);
+    const events = env.SENTRY_ORG && env.SENTRY_PROJECT && sentryEvents(env);
     sources.push([
       'sentry',
       async () => {
-        const rows = await read(url, env.SENTRY_READ_TOKEN);
-        for (const row of rows) {
-          if (!row.eventID || !Array.isArray(row.tags)) continue;
-          const tags = Object.fromEntries(
-            row.tags.filter((t) => t && typeof t.key === 'string').map((t) => [t.key, t.value]),
-          );
-          const event = {
-            event_id: row.eventID,
-            tags,
-            contexts: { api: { trace_id: row.contexts?.trace?.trace_id } },
-          };
-          for (const alert of normalize('sentry', { data: { event } }, env)) await receive(alert);
-        }
+        if (!events) throw new Error('Sentry configuration');
+        for (const { alert } of await events()) await receive(alert);
       },
     ]);
   }

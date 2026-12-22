@@ -43,7 +43,7 @@ export function inbound(message, config) {
 export function scrub(input) {
   return input
     .replace(
-      /(?:Authorization|Bearer|password|api[_-]?key|cookie|access[_-]?token|(?:GRAFANA|CLOUDFLARE_TUNNEL)_READ_TOKEN|DISCORD_TOKEN)\s*[:= ]+[^\n]+/gi,
+      /(?:Authorization|Bearer|password|api[_-]?key|cookie|access[_-]?token|(?:GRAFANA|SENTRY|CLOUDFLARE_TUNNEL)_READ_TOKEN|DISCORD_TOKEN)\s*[:= ]+[^\n]+/gi,
       '[비공개]',
     )
     .replace(/(?:gh[pousr]_|github_pat_|sk-|AIza|AQ\.|glsa_|sntrys_|sntryu_)[\w-]{12,}/g, '[비공개]')

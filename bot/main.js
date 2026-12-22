@@ -8,7 +8,7 @@ import { createWorker } from './work.js';
 import { registry } from './repositories.js';
 import { github } from './github.js';
 import { dockerVerifier } from './verify.js';
-import { monitoring, configureLoki, grafanaReader } from './monitoring.js';
+import { monitoring, configureLoki, grafanaReader, sentryReader } from './monitoring.js';
 import { cloudflareReader } from './cloudflare.js';
 import { createAlerts } from './alerts.js';
 
@@ -85,6 +85,7 @@ const tasks = createTasks({
   repositories,
   readCloudflare: cloudflareReader(env),
   readGrafana: grafanaReader(env),
+  readSentry: sentryReader(env, store),
   openaiLabel: codex ? `Codex · ${codex.model} · ${codex.effort}` : 'OpenAI',
   autoFix: env.AUTO_FIX === 'true',
 });
@@ -115,10 +116,11 @@ client.once(Events.ClientReady, async () => {
       }
     }, 60000).unref();
   }
-  // 운영자가 없는 채널에서도 봇을 멘션해 Grafana를 수동 조회할 수 있다
+  // 운영자가 없는 채널에서도 봇을 멘션해 Grafana와 Sentry를 수동 조회할 수 있다
   const pollEnabled = !!(
-    env.SENTRY_READ_TOKEN ||
-    (env.GRAFANA_READ_TOKEN && env.ALERT_ENV && config.operators.length)
+    (env.SENTRY_READ_TOKEN || env.GRAFANA_READ_TOKEN) &&
+    env.ALERT_ENV &&
+    config.operators.length
   );
   if (env.ALERT_PORT || pollEnabled) {
     if (

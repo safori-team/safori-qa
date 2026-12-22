@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { createAlerts, evidence } from '../alerts.js';
+import { sentryReader } from '../monitoring.js';
 import { openStore } from '../store.js';
 
 function fixture(t) {
@@ -177,6 +178,7 @@ test('Sentry Issue Alert의 원문, 프로젝트, 이벤트 종류를 검증하�
   env.SENTRY_PROJECT_ID = '123';
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  const summary = sentryReader({ ...env, ALERT_PORT: String(server.address().port) }, store);
   const trace = 'a'.repeat(32);
   const event = {
     event_id: 'example',
@@ -204,6 +206,7 @@ test('Sentry Issue Alert의 원문, 프로젝트, 이벤트 종류를 검증하�
   assert.equal(await send({ resource: 'issue' }), 204);
   assert.equal(await send({ action: 'resolved' }), 204);
   assert.equal(calls.length, 0);
+  assert.match(await summary(), /기록된 알림 0건/);
   assert.equal(await send(), 202);
   assert.equal(await send(), 202);
   assert.deepEqual(
@@ -211,4 +214,25 @@ test('Sentry Issue Alert의 원문, 프로젝트, 이벤트 종류를 검증하�
     ['thread', 'request'],
   );
   assert.equal(store.get('thread-id').incident.evidence.level, 'WATCH');
+  const result = await summary();
+  assert.match(result, /24시간.*알림 1건/);
+  assert.doesNotMatch(result, /example|GET |123|a{32}/);
+});
+
+test('조회 토큰이 없는 Sentry는 외부 요청 없이 최근 하루의 봇 수집 건수와 수신 설정을 구분한다', async (t) => {
+  const { env, store } = fixture(t);
+  const requests = t.mock.method(globalThis, 'fetch', () => assert.fail('외부 요청'));
+  assert.match(await sentryReader(env, store)(), /웹훅 수신이 꺼져/);
+  const summary = sentryReader({ ...env, ALERT_PORT: '8000' }, store);
+  t.mock.timers.enable({ apis: ['Date'], now: 1760000000000 });
+  store.seen('alert:sentry:past:false');
+  t.mock.timers.tick(86400001);
+  store.seen('alert:grafana:current:false');
+  store.seen('discord:alert:sentry:unrelated:false');
+  store.seen('alert:sentry:failed:false');
+  store.forget('alert:sentry:failed:false');
+  assert.match(await summary(), /알림 0건\n기록이 없어 실제 오류 여부는 알 수 없습니다/);
+  store.seen('alert:sentry:current:false');
+  assert.match(await summary(), /알림 1건/);
+  assert.equal(requests.mock.callCount(), 0);
 });
