@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scrub } from '../policy.js';
+import { inbound, scrub } from '../policy.js';
 import { registry } from '../repositories.js';
 import { createTasks } from '../tasks.js';
 import { openStore } from '../store.js';
@@ -33,6 +33,96 @@ test('조직 내 단일 대상만 허용하고 기존 스레드와 장애는 다
   assert.equal(await r.select('Front', null, { privateThread: true }), 'org/Front');
   assert.equal((await r.target('org/qa')).publishEnabled, false);
 });
+const shared = {
+  ...env,
+  PUBLIC_REPOS_ONLY: 'false',
+  DISCORD_CHANNEL_ID: 'qa',
+  TASK_REPOSITORIES: JSON.stringify({
+    'org/Front': { aliases: ['프론트'], publicThreadReadChannel: 'qa' },
+  }),
+};
+
+test('비공개 저장소 공개 조회는 지정한 채널과 저장소에서 등록된 사용자의 읽기 요청만 허용한다', async () => {
+  const r = registry(shared, {}, async () => rows);
+  const event = { thread: 't', publicThreadChannel: 'qa', mentioned: true, memberOnly: false };
+  for (const action of ['answer', 'inspect', 'access', 'review']) {
+    assert.equal(await r.select('프론트 분석해 줘', null, event, action), 'org/Front');
+    assert.equal(await r.select('이어서', { repo: 'org/Front' }, event, action), 'org/Front');
+  }
+  await assert.rejects(r.select('Front 수정', null, event, 'change'), /private read only/);
+  await assert.rejects(r.select('Front', null, event), /private read only/);
+  for (const extra of [
+    { publicThreadChannel: 'other' },
+    { publicThreadChannel: null },
+    { thread: null },
+    { memberOnly: true },
+    { memberOnly: undefined },
+    { mentioned: false },
+    { auto: true },
+  ]) {
+    await assert.rejects(r.select('Front', null, { ...event, ...extra }, 'inspect'), /private repo/);
+  }
+  for (const extra of [
+    { TASK_REPOSITORIES: '{}' },
+    { DISCORD_CHANNEL_ID: 'other' },
+    { PUBLIC_REPOS_ONLY: 'true' },
+  ]) {
+    const blocked = registry({ ...shared, ...extra }, {}, async () => rows);
+    await assert.rejects(blocked.select('Front', null, event, 'access'), /private repo/);
+  }
+  assert.deepEqual(await r.choices(event), ['Server', 'qa']);
+});
+
+test('채널 멘션에서 만든 공개 스레드와 그 안의 후속 요청에 같은 저장소 권한을 적용한다', async (t) => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const calls = [],
+    replies = [];
+  const tasks = createTasks({
+    store,
+    repositories: registry(shared, {}, async () => rows),
+    models: { select: () => 'openai' },
+    discord: {
+      start: async () => 't',
+      send: (id, text) => replies.push([id, text]),
+    },
+    work: async ({ task, decision }) => {
+      calls.push([task.repo, decision.action]);
+      return '조회 완료';
+    },
+  });
+  const config = { guild: 'g', channel: 'qa', users: ['u'], writers: ['u'], operators: [] };
+  let n = 0;
+  const send = (text, type, user = 'u') =>
+    tasks.receive(
+      inbound(
+        {
+          id: String(++n),
+          guildId: 'g',
+          author: { id: user },
+          content: '<@42> ' + text,
+          client: { user: { id: '42' } },
+          mentions: { users: new Map([['42', {}]]) },
+          channel: { id: type ? 't' : 'qa', parentId: 'qa', type, isThread: () => !!type },
+        },
+        config,
+      ),
+    );
+  await send('Front 저장소 접근 가능해?');
+  await send('관련 코드를 분석해 줘', 11);
+  await send('파일을 수정해 줘', 11);
+  assert.match(replies.at(-1)[1], /조회와 검토만/);
+  await send('Front 코드 확인해 줘', 11, 'guest');
+  assert.match(replies.at(-1)[1], /등록된 사용자/);
+  await send('Front 코드 확인해 줘', 10);
+  assert.match(replies.at(-1)[1], /비공개 스레드/);
+  assert.ok(replies.every(([id]) => id === 't'));
+  assert.deepEqual(calls, [
+    ['org/Front', 'access'],
+    ['org/Front', 'inspect'],
+  ]);
+});
+
 test('PR 대상이 없으면 질문하고 답으로 고른 저장소를 고정한다', async (t) => {
   const store = openStore(':memory:');
   t.after(() => store.close());

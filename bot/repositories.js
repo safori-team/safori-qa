@@ -104,11 +104,26 @@ export function registry(env, models, load = discover) {
       });
     return pending;
   }
-  async function select(text, task, event) {
+  async function select(text, task, event, action) {
     const pinned = task?.repo || (task?.incident ? env.INCIDENT_REPOSITORY : null);
     if (task?.incident && !pinned) throw new Error('unknown repo');
     const selected = selectRepo(await list(), env.TASK_ORG, text, pinned, profiles);
-    if (selected?.private && !event.privateThread) throw new Error('private repo');
+    if (selected?.private && !event.privateThread) {
+      const channel = profiles[selected.full]?.publicThreadReadChannel;
+      if (
+        !channel ||
+        channel !== env.DISCORD_CHANNEL_ID ||
+        channel !== event.publicThreadChannel ||
+        !event.thread ||
+        !event.mentioned ||
+        event.memberOnly !== false ||
+        event.auto ||
+        env.PUBLIC_REPOS_ONLY === 'true'
+      )
+        throw new Error('private repo');
+      if (!['access', 'answer', 'inspect', 'review'].includes(action))
+        throw new Error('private read only');
+    }
     return selected?.full;
   }
   function mentions(text) {
@@ -156,10 +171,14 @@ export function registry(env, models, load = discover) {
       env.PUBLISH_DRAFT === 'true' &&
       cfg.publish === true
     );
-    return { git, verify, publishEnabled };
+    return { git, verify, publishEnabled, privateRepo: !!item.private };
   }
   async function work(job) {
     const options = job.task.repo ? await target(job.task.repo) : {};
+    if (options.privateRepo && !job.privateThread) {
+      if (job.decision.action === 'change') throw new Error('private read only');
+      return createWorker({ models, git: options.git })({ ...job, canWrite: false });
+    }
     return createWorker({ models, ...options })(job);
   }
   return { list, select, target, work, mentions, choices };

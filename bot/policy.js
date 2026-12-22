@@ -1,3 +1,4 @@
+const PUBLIC_THREAD_TYPE = 11;
 const PRIVATE_THREAD_TYPE = 12;
 
 // Discord의 실제 작성자·대화 범위가 권한의 출처다. 모델과 인용문은 권한을 부여하지 않는다.
@@ -34,6 +35,8 @@ export function inbound(message, config) {
     memberOnly,
     mentionsOthers: message.mentions?.users?.some?.((user) => user.id !== bot) ?? false,
     privateThread: thread && channel.type === PRIVATE_THREAD_TYPE,
+    // 채널 본문에서 호출하면 원본 메시지에 공개 스레드를 만든 뒤 저장소를 선택한다
+    publicThreadChannel: !thread || channel.type === PUBLIC_THREAD_TYPE ? parent : null,
     text: withoutBot.replace(/^[\s,:，：]+/u, ''),
     writer: !memberOnly && config.writers.includes(message.author.id),
     operator: !memberOnly && config.operators.includes(message.author.id),

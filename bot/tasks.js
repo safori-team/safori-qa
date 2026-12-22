@@ -60,7 +60,8 @@ const failures = {
   'unknown repo': '허용된 저장소 이름이나 GitHub 링크를 확인해 주세요',
   'multiple repos': '한 스레드에서 저장소 하나만 지정해 주세요',
   'different repo': '다른 저장소는 새 스레드에서 요청해 주세요',
-  'private repo': '비공개 저장소는 봇을 초대한 비공개 스레드에서 요청해 주세요',
+  'private repo': '이 채널에서 공유되지 않은 비공개 저장소는 비공개 스레드에서 요청해 주세요',
+  'private read only': '공개 스레드에서는 비공개 저장소 조회와 검토만 가능합니다',
   'repository list': 'GitHub 저장소 목록과 앱 설치 권한을 확인해 주세요',
   'claude login': '봇 실행 계정에서 claude auth login --claudeai로 로그인해 주세요',
   'claude execution': 'Claude Code를 실행하지 못했습니다\nCLI 버전과 구독 한도를 확인해 주세요',
@@ -257,7 +258,10 @@ export function createTasks({
       const needsRepo =
         decision.action !== 'answer' || task?.pr || task?.reviewNumber || task?.repo || job.mentionsRepo;
       stage = 'GitHub 저장소 확인';
-      const selected = repositories && needsRepo ? await repositories.select(text, task, event) : repo;
+      const selected =
+        repositories && needsRepo
+          ? await repositories.select(text, task, event, decision.action)
+          : repo;
       signal.throwIfAborted();
       task ??= { thread, owner: event.actor, version: 0, history: [], state: 'ready' };
       if (selected) task.repo = selected;
@@ -320,6 +324,7 @@ export function createTasks({
           task,
           decision,
           canWrite: !!(event.writer && responsible),
+          privateThread: event.privateThread,
           request: text,
           additions: job.additions,
           signal,
