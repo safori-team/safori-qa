@@ -262,3 +262,26 @@ test('입력 표시가 실패해도 판단하며 중단하면 표시 타이머�
   await job;
   assert.deepEqual(sent, ['작업을 중단했습니다.']);
 });
+
+test('질문을 무시 또는 제어로 분류해도 답변을 보내며 상태는 바꾸지 않는다', async (t) => {
+  const { send, sent, jobs, store } = fixture(t, ['ignore', 'status', 'stop', 'ignore']);
+  await send('연결 확인 가능해?');
+  await send('서버가 정상인가요?');
+  await send('중단해도 될까요?');
+  await send('어때?', { mentionsOthers: true });
+  await send('진행 상황?');
+  assert.equal(sent.length, 4);
+  assert.match(sent[0][1], /질문/);
+  assert.match(sent[1][1], /진행 중인 작업이 없/);
+  assert.match(sent[2][1], /변경하지/);
+  assert.equal(jobs.length, 0);
+  assert.equal(store.get('a'), null);
+});
+
+test('진행 중인 작업의 질문형 상태 조회에 응답한다', async (t) => {
+  const { send, sent, store } = fixture(t, ['answer', 'status']);
+  await send('검토해 줘');
+  await send('지금 어디쯤 왔어?');
+  assert.match(sent.at(-1)[1], /ready/);
+  assert.equal(store.get('a').state, 'ready');
+});

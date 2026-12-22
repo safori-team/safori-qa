@@ -1,3 +1,4 @@
+import { isCloudflareCheck } from './cloudflare.js';
 import { command, intent, scrub } from './policy.js';
 
 // Discord 입력 표시는 10초 뒤 사라진다. 중간 안내를 보낸 직후에도 다시 표시한다.
@@ -53,6 +54,7 @@ export function createTasks({
   work,
   repo,
   repositories,
+  readCloudflare,
   openaiLabel = 'OpenAI',
   autoFix = false,
 }) {
@@ -80,7 +82,7 @@ export function createTasks({
       task.waiting = null;
       task.reason = '재개했습니다. 이어서 할 일을 적어 주세요.';
     } else if (action === 'ack') {
-      if (!task.incident) return;
+      if (!task.incident) return reply('인수할 장애가 없습니다.');
       task.owner = event.actor;
       task.incident.ack = true;
       task.reason = '담당자가 인수했습니다.';
@@ -108,8 +110,28 @@ export function createTasks({
     if (task && fast) return control(task, event, fast);
     if (text !== event.text)
       return reply('민감한 정보가 포함되어 처리하지 않았습니다. 내용을 지운 뒤 다시 요청해 주세요.');
-    if (task?.state === 'done' || (task?.waiting && task.waiting !== event.actor)) return;
+    if (task?.waiting && task.waiting !== event.actor) return;
     if (/^(?:\s*>|[“"‘'\x60]).*$/su.test(text)) return;
+    const question =
+      !event.auto &&
+      !!thread &&
+      !event.mentionsOthers &&
+      /[?？]|(?:나요|까요|니|는지|어때|가능해|알려줘)[.!]*$/u.test(text);
+    if (readCloudflare && thread && !event.auto && !event.mentionsOthers && isCloudflareCheck(text)) {
+      if (!event.operator) return reply('Cloudflare 조회에는 운영자 권한이 필요합니다.');
+      const typing = showTyping(discord, () => thread, signal);
+      try {
+        const result = await readCloudflare(signal);
+        if (!signal.aborted) return reply(result);
+      } finally {
+        typing.stop();
+      }
+      return;
+    }
+    if (task?.state === 'done') {
+      if (question) return reply('종료된 작업입니다. 새 스레드에서 시작해 주세요.');
+      return;
+    }
     const request = intent(text);
     if (event.auto && task?.incident?.recovered) return;
     const data = {
@@ -126,7 +148,11 @@ export function createTasks({
       if (repositories) data.repo = await repositories.select(text, task, event);
       const decision = await models.decide(data, request.provider, signal);
       signal.throwIfAborted();
-      if (decision.action === 'ignore') return;
+      if (decision.action === 'ignore') {
+        if (!question) return;
+        // 모호한 질문은 확인만 요청하고, 무시된 입력으로 도구를 실행하지 않는다.
+        return reply('질문을 받았습니다. 어떤 대상에서 무엇을 확인할지 조금 더 알려 주세요.');
+      }
       if (
         decision.pr &&
         decision.pr !== task?.pr?.number &&
@@ -138,9 +164,19 @@ export function createTasks({
         throw new Error('unrequested PR');
       }
       if (['status', 'stop', 'resume', 'done', 'ack'].includes(decision.action)) {
-        if (task && !event.auto && !/지\s*마|지\s*말|하지\s*않|[?]/.test(text))
-          return control(task, event, decision.action);
-        return;
+        if (event.auto) return;
+        if (decision.action === 'status') {
+          if (task) return control(task, event, 'status');
+          if (thread) return reply('이 스레드에는 진행 중인 작업이 없습니다. 확인할 대상을 알려 주세요.');
+          return;
+        }
+        if (!thread || event.mentionsOthers) return;
+        if (question || /지\s*마|지\s*말|하지\s*않/.test(text))
+          return reply(
+            '작업 상태를 변경하지 않았습니다. 상태 확인은 “진행 상황”, 중단은 “멈춰 줘”라고 입력하세요.',
+          );
+        if (!task) return reply('이 스레드에는 진행 중인 작업이 없습니다.');
+        return control(task, event, decision.action);
       }
       if (stopped(task) || task?.state === 'handoff') return reply(status(task));
       if (!thread) thread = await discord.start(event.id);
@@ -261,6 +297,11 @@ export function createTasks({
     if (event.thread && ['stop', 'status', 'ack'].includes(action)) {
       const task = store.get(key);
       if (task) return control(task, event, action);
+      if (action === 'status')
+        return discord.send(
+          key,
+          active.has(key) ? '요청을 분류하고 있습니다.' : '이 스레드에는 진행 중인 작업이 없습니다.',
+        );
       if (action === 'stop' && active.get(key)?.actor === event.actor) {
         cancel(key);
         return discord.send(key, '작업을 중단했습니다.');

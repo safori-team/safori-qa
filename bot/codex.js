@@ -2,7 +2,16 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { withCli } from './cli.js';
 
+export function codexSettings(env) {
+  const model = env.CODEX_MODEL || 'gpt-6.3-astra';
+  const effort = env.CODEX_REASONING_EFFORT || 'medium';
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(model)) throw new Error('CODEX_MODEL');
+  if (!['low', 'medium', 'high', 'xhigh'].includes(effort)) throw new Error('CODEX_REASONING_EFFORT');
+  return { model, effort };
+}
+
 export function runCodex(env, system, input, signal) {
+  const { model, effort } = codexSettings(env);
   return withCli('codex', env, signal, async (invoke, cwd) => {
     const { stdout, stderr } = await invoke(['login', 'status']);
     const login = stdout + stderr;
@@ -11,6 +20,10 @@ export function runCodex(env, system, input, signal) {
     const args = [
       'exec',
       '--ephemeral',
+      '--model',
+      model,
+      '-c',
+      'model_reasoning_effort=' + JSON.stringify(effort),
       '--ignore-user-config',
       '--skip-git-repo-check',
       '--sandbox',

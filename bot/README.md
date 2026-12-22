@@ -29,7 +29,8 @@ chmod 600 .env
 | [ChatGPT 구독](https://developers.openai.com/codex/noninteractive) | `OPENAI_MODE=codex` | `codex login`에서 ChatGPT 선택 | `codex login status`에서 ChatGPT 확인 |
 | [Claude 구독](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) | `ANTHROPIC_MODE=claude` | `claude auth login --claudeai` | `claude auth status --json`에서 `authMethod`가 `claude.ai`이고 구독 종류가 표시되는지 확인 |
 
-- 구독을 쓰는 실행기의 API 키와 모델 ID는 비워 둔다. Gemini 판단용 키와 모델 ID는 계속 필요하다. “클로드로 검토해 줘”, “코덱스로 원인을 정리해 줘”처럼 지정할 수 있다. 지정하지 않으면 Gemini가 활성화된 실행기 중에서 선택한다.
+- Codex 구독의 기본값은 `CODEX_MODEL=gpt-6.3-astra`, `CODEX_REASONING_EFFORT=medium`이다. 모델과 추론 강도(`low`, `medium`, `high`, `xhigh`)를 바꿀 때는 구독에서 지원하는 조합을 지정하고 봇을 재시작한다. 진행 안내에 실제 전달하는 설정이 표시된다.
+- 구독을 쓰는 실행기의 API용 키와 API용 모델 ID는 비워 둔다. Gemini 판단용 키와 모델 ID는 계속 필요하다. “클로드로 검토해 줘”, “코덱스로 원인을 정리해 줘”처럼 지정할 수 있다. 지정하지 않으면 Gemini가 활성화된 실행기 중에서 선택한다.
 - 봇은 매번 로그인 상태를 확인한다. Codex는 읽기 전용으로, Claude Code는 `--safe-mode`, `--restricted`, `--strict-mcp-config`, `--tools ""`를 지원하는 버전으로 실행한다. Claude에는 표준 입력으로 자료를 전달하고 세션을 저장하지 않는다. GitHub 검증과 발행은 봇이 별도로 처리한다.
 - 인증 확인이나 실행에 실패하면 해당 작업을 보류한다. 봇은 API 키로 재시도하지 않는다. Claude 계정에서 [Usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)를 활성화했다면 구독 한도를 넘긴 사용량이 별도 과금될 수 있다. 구독 한도 내에서만 쓰려면 계정의 Settings → Usage에서 이 옵션을 끈다.
 - 한쪽을 사용하지 않으려면 해당 모드 변수를 삭제하고 키와 모델 ID도 비워 둔다. 기존 설정과의 호환을 위해 모드를 생략하거나 `api`로 지정하면 해당 서비스의 키와 모델 ID가 모두 있을 때만 API를 사용한다. OpenAI는 `OPENAI_API_KEY`와 `OPENAI_MODEL`, Anthropic은 `ANTHROPIC_API_KEY`와 `ANTHROPIC_MODEL`을 사용한다. 실행기는 최소 하나 필요하다.
@@ -101,3 +102,10 @@ TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","pat
 `Dockerfile.runtime`은 bot 디렉터리에서 빌드한다. 빌드 컨텍스트에는 package*.json과 런타임 *.js만 포함한다. `/config/bot.env`는 읽기 전용, `/state`는 UID 1000 전용 영속 볼륨으로 지정하고 `TASK_DB=/state/tasks.sqlite`와 `/state/codex` 디렉터리를 준비한다. Codex는 동일한 사용자와 볼륨으로 직접 로그인한다. Docker 소켓과 호스트 자격 증명은 마운트하지 않는다. 별도 검증기를 준비하지 않은 컨테이너는 조회와 분석만 수행한다. Discord 연결은 동시에 한 곳에서만 실행한다.
 
 Java 17 검증 이미지는 신뢰할 수 있는 Gradle 8.11.1 서버의 build.gradle, settings.gradle만 있는 별도 디렉터리를 컨텍스트로 사용해 `docker build -f bot/Dockerfile.gradle <경로>`로 빌드한다. 의존성을 바꾸면 이미지를 다시 준비하고 테스트를 실행한 뒤 이미지 ID를 갱신한다.
+
+## Cloudflare 상태 조회
+
+`DISCORD_OPERATORS`에 등록한 허용 사용자가 스레드에서 “클라우드플레어 상태 확인해 줘”라고 입력하면 봇이 직접 조회한다. 이 조회는 Gemini나 Codex로 보내지 않는다. 대화에 적힌 URL은 호출하지 않는다.
+
+- `CLOUDFLARE_CHECK_HOSTS`에 공개 호스트명만 쉼표로 구분해 최대 5개 등록한다. [Cloudflare DNS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)의 A 레코드 응답과 HTTPS 루트의 HEAD 상태 코드, CF-Ray 헤더 유무를 확인한다. 리디렉션은 따라가지 않는다. 루트에 페이지가 없는 서비스는 정상이어도 404를 반환할 수 있다.
+- [터널 상태 조회](https://developers.cloudflare.com/api/resources/zero_trust/subresources/tunnels/subresources/cloudflared/methods/get/)가 필요하면 대상 계정의 Cloudflare Tunnel Read 권한만 부여한 API 토큰을 `CLOUDFLARE_TUNNEL_READ_TOKEN`에 저장하고 `CLOUDFLARE_ACCOUNT_ID`와 `CLOUDFLARE_TUNNEL_ID`를 지정한다. 커넥터 실행 토큰이나 개인 CLI 로그인은 사용하지 않는다. Discord에는 요약 상태만 보낸다.

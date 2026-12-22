@@ -1,5 +1,6 @@
 import { Client, Events, GatewayIntentBits, ChannelType } from 'discord.js';
 import { openStore } from './store.js';
+import { codexSettings } from './codex.js';
 import { createModels } from './models.js';
 import { inbound } from './policy.js';
 import { createTasks } from './tasks.js';
@@ -8,6 +9,7 @@ import { registry } from './repositories.js';
 import { github } from './github.js';
 import { dockerVerifier } from './verify.js';
 import { monitoring, configureLoki } from './monitoring.js';
+import { cloudflareReader } from './cloudflare.js';
 import { createAlerts } from './alerts.js';
 
 process.umask(0o077);
@@ -33,6 +35,7 @@ const client = new Client({
 });
 const store = openStore(env.TASK_DB ?? './data/tasks.sqlite');
 const models = createModels(env);
+const codex = env.OPENAI_MODE === 'codex' && codexSettings(env);
 const repositories = env.TASK_ORG ? registry(env, models) : null;
 const git = repositories ? null : await github(env);
 const verify = dockerVerifier(env);
@@ -81,7 +84,8 @@ const tasks = createTasks({
   work,
   repo: git?.repo,
   repositories,
-  openaiLabel: env.OPENAI_MODE === 'codex' ? 'Codex' : 'OpenAI',
+  readCloudflare: cloudflareReader(env),
+  openaiLabel: codex ? `Codex · ${codex.model} · ${codex.effort}` : 'OpenAI',
   autoFix: env.AUTO_FIX === 'true',
 });
 client.once(Events.ClientReady, async () => {

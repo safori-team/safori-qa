@@ -20,6 +20,7 @@ export function inbound(message, config) {
     id: message.id,
     thread: thread ? channel.id : null,
     actor: message.author.id,
+    mentionsOthers: message.mentions?.users?.some((user) => user.id !== message.client?.user?.id) ?? false,
     privateThread: thread && channel.type === PRIVATE_THREAD_TYPE,
     text: message.content.trim(),
     writer: config.writers.includes(message.author.id),

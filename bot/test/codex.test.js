@@ -84,3 +84,18 @@ test('API 인증 또는 CLI 오류가 발생해도 OpenAI API를 호출하지 �
   }
   assert.equal(fetch.mock.callCount(), 0);
 });
+
+test('구독 기본 모델과 추론 강도를 명시하고 환경 설정으로 바꿀 수 있다', async (t) => {
+  const env = await fakeCli(t);
+  for (const [overrides, model, effort] of [
+    [{}, 'gpt-6.3-astra', 'medium'],
+    [{ CODEX_MODEL: 'another-model', CODEX_REASONING_EFFORT: 'high' }, 'another-model', 'high'],
+  ]) {
+    const m = createModels({ ...env, ...overrides });
+    const { args } = JSON.parse(await m.execute('openai', '테스트', {}, new AbortController().signal));
+    assert.equal(args[args.indexOf('--model') + 1], model);
+    assert.ok(args.includes('model_reasoning_effort="' + effort + '"'));
+  }
+  assert.throws(() => createModels({ ...env, CODEX_MODEL: '--help' }), /CODEX_MODEL/);
+  assert.throws(() => createModels({ ...env, CODEX_REASONING_EFFORT: 'custom' }), /CODEX_REASONING/);
+});
