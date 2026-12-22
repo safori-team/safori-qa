@@ -210,12 +210,11 @@ export function createTasks({
 
   async function processEvent(event, job, current, read) {
     const { signal, controller } = job;
-    const { text } = event;
-    let thread = event.thread;
+    const { text, thread } = event;
     let task;
     let started = false;
     let stage = '요청 처리';
-    const reply = (message) => respond({ ...event, thread }, message);
+    const reply = (message) => respond(event, message);
     const typing = showTyping(discord, () => thread, signal);
     try {
       if (read) {
@@ -259,19 +258,6 @@ export function createTasks({
         decision.action !== 'answer' || task?.pr || task?.reviewNumber || task?.repo || job.mentionsRepo;
       stage = 'GitHub 저장소 확인';
       const selected = repositories && needsRepo ? await repositories.select(text, task, event) : repo;
-      signal.throwIfAborted();
-      stage = 'Discord 스레드 생성';
-      if (!thread) {
-        try {
-          thread = await discord.start(event.id);
-        } catch (error) {
-          if (event.mentioned && decision.action === 'answer' && error.code === 50013) {
-            stage = '답변 작성';
-            return await answerNow(event, job);
-          }
-          throw error;
-        }
-      }
       signal.throwIfAborted();
       task ??= { thread, owner: event.actor, version: 0, history: [], state: 'ready' };
       if (selected) task.repo = selected;
@@ -402,11 +388,24 @@ export function createTasks({
     }
   }
 
-  function receive(raw) {
+  async function receive(raw) {
     if (!raw || store.seen('discord:' + raw.id)) return;
     const { text, queued } = delivery(raw.text);
     const event = { ...raw, text };
     const reply = (message) => respond(event, message);
+    // 빠른 조회와 제어 명령도 같은 스레드에서 응답하고 작업을 구분한다
+    if (!event.thread && event.mentioned) {
+      try {
+        event.thread = await discord.start(event.id);
+        if (!event.thread) throw new Error('missing thread');
+      } catch (error) {
+        return reply(
+          error?.code === 50013
+            ? '스레드를 만들 수 없습니다\n봇의 스레드 생성 권한을 확인해 주세요'
+            : '스레드를 만들 수 없습니다\n잠시 후 다시 멘션해 주세요',
+        );
+      }
+    }
     if (text !== scrub(text))
       return reply('민감한 정보가 포함되어 처리하지 않았습니다\n내용을 지운 뒤 다시 요청해 주세요');
     if (/^(?:\s*>|[“"‘'\x60])/u.test(text) || (event.mentionsOthers && !event.mentioned)) return;

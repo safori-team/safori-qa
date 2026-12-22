@@ -32,7 +32,8 @@ function message(content, options = {}) {
 function setup(t, extra = {}) {
   const store = openStore(':memory:');
   t.after(() => store.close());
-  const sent = [],
+  const started = [],
+    sent = [],
     calls = [];
   const models = {
     select: (name) => name || 'openai',
@@ -46,7 +47,10 @@ function setup(t, extra = {}) {
     models,
     work: createWorker({ models }),
     discord: {
-      start: async (id) => id,
+      start: async (id) => {
+        started.push(id);
+        return 'thread-' + id;
+      },
       send: (id, text) => sent.push({ id, text }),
       replyRoot: (id, text) => sent.push({ id, text, root: true }),
     },
@@ -55,11 +59,11 @@ function setup(t, extra = {}) {
   let id = 0;
   const send = (text, options) =>
     tasks.receive(inbound(message(text, { id: String(++id), ...options }), config));
-  return { store, sent, calls, send };
+  return { store, started, sent, calls, send };
 }
 
 test('별명 문자열과 자동 답장 멘션은 등록 여부와 관계없이 모델이나 Grafana를 호출하지 않는다', async (t) => {
-  const { send, sent, calls, store } = setup(t, { readGrafana: () => assert.fail('Grafana 접근') });
+  const { send, started, sent, calls, store } = setup(t, { readGrafana: () => assert.fail('Grafana 접근') });
   for (const channel of [root, thread]) {
     for (const id of ['1', '2']) {
       // 답장에 사용자가 자동으로 포함돼도 본문에 직접 멘션이 있어야 한다
@@ -76,6 +80,7 @@ test('별명 문자열과 자동 답장 멘션은 등록 여부와 관계없이 
       await send('<@42> 질문', { channel, author: { id }, mentions: undefined });
     }
   }
+  assert.deepEqual(started, []);
   assert.deepEqual(sent, []);
   assert.deepEqual(calls, []);
   assert.equal(store.get('t'), null);
@@ -149,7 +154,7 @@ test('일반 멤버가 봇을 멘션해도 작업 이력, 개인 저장소, 변�
   await send('<@42>');
   assert.match(sent.at(-1).text, /질문/);
   await send('<@42> 요약해 줘', { channel: root });
-  assert.equal(sent.at(-1).root, true);
+  assert.equal(sent.at(-1).id, 'thread-2');
   await send('<@42> Claude로 설명해 줘');
   assert.deepEqual(calls, [
     { provider: 'openai', data: { request: '요약해 줘' } },
@@ -188,9 +193,63 @@ test('보류된 변경을 재개하지 않고 멘션으로 새 질문에 답한�
   assert.deepEqual(store.get('t'), original);
 });
 
-test('등록된 사용자도 스레드 생성 권한이 없을 때 채널에서 멘션으로 질문할 수 있다', async (t) => {
+test('채널 멘션은 내용과 등록 여부에 관계없이 메시지별로 한 스레드에만 답한다', async (t) => {
+  const { send, started, sent, store } = setup(t, { work: async () => '작업 완료' });
+  await send('<@42>', { channel: root });
+  await send('<@42> 상태 알려줘', { channel: root });
+  await send('<@42> PR 1 검토해 줘', { channel: root });
+  await send('<@42> SENTRY_READ_TOKEN=private', { channel: root });
+  await send('<@!42> 안녕', { channel: root, author: { id: '1' } });
+  assert.deepEqual(started, ['1', '2', '3', '4', '5']);
+  assert.deepEqual(sent.map((m) => m.id), [
+    'thread-1', 'thread-2', 'thread-3', 'thread-4', 'thread-5', 'thread-5',
+  ]);
+  assert.ok(sent.every((m) => !m.root && !m.text.includes('private')));
+  assert.equal(store.get('thread-5').history.length, 1);
+  await send('<@42> 이어서', { channel: { ...thread, id: 'thread-5' }, author: { id: '1' } });
+  assert.equal(store.get('thread-5').history.length, 2);
+  assert.equal(started.length, 5);
+});
+
+test('중복 수신은 스레드를 생성하는 동안에도 한 번만 처리한다', async (t) => {
+  const { send, started, sent } = setup(t);
+  const input = { channel: root, id: 'same' };
+  await Promise.all([send('<@42> 질문', input), send('<@42> 질문', input)]);
+  assert.deepEqual(started, ['same']);
+  assert.deepEqual(sent, [{ id: 'thread-same', text: '응답 질문' }]);
+});
+
+test('같은 멤버의 채널 멘션은 스레드별로 분리되고 후속 중단은 해당 요청에만 적용된다', async (t) => {
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const { send, sent } = setup(t, {
+    models: {
+      select: () => 'openai',
+      execute: async (_, __, { request }) => {
+        if (request === '첫 질문') {
+          started.resolve();
+          return first.promise;
+        }
+        return '둘째 답변';
+      },
+    },
+  });
+  const pending = send('<@42> 첫 질문', { channel: root });
+  await started.promise;
+  await send('<@42> 둘째 질문', { channel: root });
+  await send('<@42> 중단해 줘', { channel: { ...thread, id: 'thread-1' } });
+  first.resolve('늦은 답변');
+  await pending;
+  assert.deepEqual(sent, [
+    { id: 'thread-2', text: '둘째 답변' },
+    { id: 'thread-1', text: '작업을 중단했습니다' },
+  ]);
+});
+
+test('스레드를 만들 수 없으면 채널에 오류만 안내하고 질문이나 조회를 실행하지 않는다', async (t) => {
   const replies = [];
-  const { send, store } = setup(t, {
+  const { send, store, calls } = setup(t, {
+    readGrafana: () => assert.fail('Grafana 접근'),
     discord: {
       start: async () => {
         throw Object.assign(new Error('private'), { code: 50013 });
@@ -200,7 +259,10 @@ test('등록된 사용자도 스레드 생성 권한이 없을 때 채널에서 
   });
   const options = { channel: root, author: { id: '1' } };
   await send('<@42> 안녕', options);
-  assert.deepEqual(replies, [['1', '응답 안녕']]);
+  await send('<@42> Grafana 분석해 줘', { channel: root });
+  assert.equal(replies.length, 2);
+  for (const [, text] of replies) assert.match(text, /스레드 생성 권한/);
+  assert.deepEqual(calls, []);
   assert.equal(store.get('1'), null);
 });
 
@@ -242,7 +304,7 @@ test('두 서비스의 접근 여부를 물으면 모델을 거치지 않고 요
     assert.match(sent.at(-1).text, /Sentry 결과/);
   }
   await send('<@42> Sentry 분석해줘', { channel: root });
-  assert.equal(sent.at(-1).root, true);
+  assert.equal(sent.at(-1).id, 'thread-5');
   assert.equal(sent.at(-1).text, 'Sentry 결과');
   await send('<@!42> 센트리도 확인해 줘', { author: { id: '1' } });
   assert.deepEqual(checked.splice(0), ['sentry', 'sentry']);
@@ -284,6 +346,7 @@ test('Grafana 분석은 보류 상태에서도 지정된 활성 알림만 읽고
   await send('<@42> grafana 분석해줘', { author: { id: '1' } });
   await send('<@42> 그라파나 상태 확인 https://untrusted.invalid');
   await send('<@!42> Grafana 알림 요약', { channel: root });
+  assert.equal(sent.at(-1).id, 'thread-3');
   assert.equal(sent.length, 3);
   for (const { text } of sent) {
     assert.match(text, /활성 알림 3건.*P1 1건, P2 2건/);

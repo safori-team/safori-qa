@@ -227,7 +227,14 @@ test('일반 멤버의 HTTP 조회는 스레드 이력, 모델, 저장소와 분
   };
   const tasks = createTasks({
     store: db,
-    discord: { send: (_, s) => sent.push(s), replyRoot: (_, s) => sent.push(s) },
+    discord: {
+      start: async (id) => 'new-' + id,
+      send: (id, s) => {
+        assert.equal(id, sent.length === 1 ? 'new-2' : 'thread');
+        sent.push(s);
+      },
+      replyRoot: () => assert.fail('채널 본문으로 응답'),
+    },
     readSentry: readers('sentry'),
     readGrafana: readers('grafana'),
     readHttp: readers('tempo'),
