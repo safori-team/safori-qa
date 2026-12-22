@@ -166,6 +166,33 @@ TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","pat
 
 Java 17 검증 이미지는 신뢰할 수 있는 Gradle 8.11.1 서버의 build.gradle, settings.gradle만 있는 별도 디렉터리를 컨텍스트로 사용해 `docker build -f bot/Dockerfile.gradle <경로>`로 빌드한다. 의존성을 바꾸면 이미지를 다시 준비하고 테스트를 실행한 뒤 이미지 ID를 갱신한다.
 
+### GitHub Actions로 alpha 배포
+
+[`Discord 봇 검증 및 alpha 배포`](../.github/workflows/deploy-discord-bot.yml)는 `feat/14-discord-tasks`에 푸시할 때마다 전체 테스트와 Linux x86_64 이미지 빌드를 실행한다
+검증에는 AWS 권한과 Discord 토큰이 필요 없다
+워크플로가 기본 브랜치에 들어가면 Actions의 `Run workflow`에서 `main` 또는 `feat/14-discord-tasks`를 선택해 수동으로 실행할 수 있다
+`main` 푸시와 외부 PR에서는 봇 배포가 자동으로 실행되지 않는다
+
+배포를 사용하려면 다음 순서로 설정한다
+
+1. 서울 리전에 태그를 덮어쓸 수 없는 ECR 저장소 `safori-qa-discord-bot`과 [SSM 명령 문서](deploy/alpha.ssm.yml) `SaforiQaDeployBotAlpha`를 만든다
+2. 봇을 실행할 alpha 인스턴스에 Docker, AWS CLI, `ENV_VAR`를 지원하는 SSM Agent와 해당 ECR 저장소의 이미지 읽기 권한을 준비한다
+3. 호스트의 `/opt/safori-qa-discord-bot/config/bot.env`를 UID 1000이 읽을 수 있게 설정하고 `/opt/safori-qa-discord-bot/state`에 UID 1000 전용 영속 디스크를 연결한다
+   기존 봇이 있으면 실행 위치를 먼저 확인하고 중지한 뒤 설정, `tasks.sqlite`와 `codex` 디렉터리를 포함한 상태 전체를 옮긴다
+   컨테이너는 `/config`를 읽기 전용으로 연결하고 `TASK_DB=/state/tasks.sqlite`를 사용한다
+4. GitHub 환경 `bot-alpha`에 배포 승인자를 지정하고 배포 브랜치를 `feat/14-discord-tasks`와 `main`으로 제한한다
+   환경 시크릿 `BOT_AWS_ROLE_TO_ASSUME`에 봇 전용 역할 ARN을, `BOT_ALPHA_INSTANCE_ID`에 해당 인스턴스 ID를 등록한다
+5. 역할의 OIDC 신뢰 조건은 대상 `sts.amazonaws.com`과 이 저장소의 `bot-alpha` 환경으로 제한한다
+   현재 저장소의 `sub`는 `repo:safori-team@183119563/safori-qa@1441451233:environment:bot-alpha`다
+   역할에는 ECR 로그인과 봇 저장소에 대한 이미지 업로드 및 `ecr:DescribeImages`, 지정한 SSM 문서와 alpha 인스턴스에 대한 `ssm:SendCommand`, 결과 조회용 `ssm:ListCommandInvocations`만 허용한다
+6. 저장소 Actions 변수 `BOT_ALPHA_DEPLOY_ENABLED`를 `true`로 설정하면 검증을 통과한 커밋이 배포 승인 대상으로 올라온다
+   변수를 지우거나 `false`로 설정하면 검증만 실행한다
+
+승인 시 브랜치의 최신 커밋인지 확인하고 검증한 이미지를 ECR에 올린다
+SSM 문서는 이미지 다이제스트만 받아 기존 봇을 중지한 뒤 새 봇을 실행한다
+90초 안에 Discord 연결과 채널 확인이 끝나지 않으면 새 컨테이너를 제거하고 기존 컨테이너를 다시 시작한다
+처음 배포할 때는 복구할 컨테이너가 없으므로 SSM 실행 결과를 확인한다
+
 ## Cloudflare 상태 조회
 
 운영자가 봇을 멘션해 `클라우드플레어 상태 확인해 줘`라고 요청하면 모델을 거치지 않고 등록한 대상만 조회한다

@@ -1,0 +1,80 @@
+schemaVersion: '2.2'
+description: alpha에서 Discord 봇 이미지를 교체하고 시작 실패 시 기존 컨테이너를 복구한다
+parameters:
+  ImageDigest:
+    type: String
+    allowedPattern: '^sha256:[0-9a-f]{64}$'
+    interpolationType: ENV_VAR
+mainSteps:
+  - name: deployBot
+    action: aws:runShellScript
+    inputs:
+      timeoutSeconds: '330'
+      runCommand:
+        - |
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+          fail() { echo "$1" >&2; exit 1; }
+          [[ "$SSM_ImageDigest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail '잘못된 이미지 다이제스트'
+          name=safori-qa-discord-bot
+          base=/opt/safori-qa-discord-bot
+          label=com.safori.bot=alpha
+          exec 9>"/run/lock/$name.lock"
+          flock -n 9 || fail '다른 배포가 진행 중'
+          [[ -f "$base/config/bot.env" && -d "$base/state" ]] || fail '봇 설정과 상태 디렉터리 확인 필요'
+          [[ "$(stat -c %u "$base/state")" == 1000 ]] || fail '상태 디렉터리 소유자 확인 필요'
+
+          # 같은 이름의 다른 서비스나 이전 복구 작업을 덮어쓰지 않는다
+          old=$(docker ps -aq --filter "name=^/$name$")
+          active=$(docker ps -q --filter "label=$label" --filter status=running)
+          pending=$(docker ps -aq --filter "name=^/$name[.](next|previous)$")
+          [[ "$old" == "$active" && -z "$pending" ]] || fail '기존 컨테이너 이름과 배포 상태 확인 필요'
+          export AWS_DEFAULT_REGION=ap-northeast-2
+          account=$(aws sts get-caller-identity --query Account --output text)
+          registry="$account.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com"
+          image="$registry/$name@$SSM_ImageDigest"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          candidate=
+          renamed=false
+          cleanup() {
+            result=$?
+            rm -f "$DOCKER_CONFIG/config.json" || true
+            rmdir "$DOCKER_CONFIG" || true
+            if [[ -n "$candidate" ]]; then
+              docker rm -f "$candidate"
+              if [[ -n "$old" ]]; then
+                if [[ "$renamed" == true ]]; then docker rename "$old" "$name"; fi
+                docker start "$old"
+              fi
+            fi
+            exit "$result"
+          }
+          trap cleanup EXIT
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          timeout 150 docker pull "$image"
+          candidate=$(docker create --name "$name.next" --label "$label" \
+            --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$base/config,dst=/config,readonly" \
+            --mount "type=bind,src=$base/state,dst=/state" \
+            --env TASK_DB=/state/tasks.sqlite "$image")
+          if [[ -n "$old" ]]; then docker stop --time 20 "$old"; fi
+          docker start "$candidate"
+          for attempt in {1..45}; do
+            [[ -n "$(docker ps -q --filter "id=$candidate" --filter status=running)" ]] || fail '새 봇 종료'
+            if docker logs "$candidate" 2>&1 | grep -F 'Discord task bot ready. Draft publishing:' >/dev/null; then
+              if [[ -n "$old" ]]; then
+                docker rename "$old" "$name.previous"
+                renamed=true
+              fi
+              docker rename "$candidate" "$name"
+              docker update --restart unless-stopped "$candidate"
+              candidate=
+              if [[ -n "$old" ]]; then docker rm "$old"; fi
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Discord 연결 확인 시간 초과' >&2
+          exit 1
