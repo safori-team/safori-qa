@@ -140,7 +140,7 @@ export function createAlerts({ env, store, discord, tasks, collect = evidence })
       id: 'alert:' + alert.id,
       auto: true,
       text: canFix
-        ? '확인한 서버 예외를 재현하고 회귀 테스트와 수정안을 추가해 줘. 검증 후 Draft PR을 만들어 줘.'
+        ? '확인한 서버 예외를 재현하고 회귀 테스트와 수정안을 추가해 줘'
         : '확인한 장애 증거와 미확인 사항을 구분하고 다음 조사 방법을 알려줘.',
     });
     Promise.resolve(run).catch(() => console.error('incident analysis failed'));

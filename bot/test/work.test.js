@@ -29,7 +29,7 @@ test('없는 파일 덮어쓰기, 금지 경로, 임의 삭제와 유일하지 �
   assert.equal(editFiles([change], sources, snapshot, prefixes)[path], 'if (!entries) return 0');
 });
 
-function fixture({ passes, approved = true, enabled = true, incident = false }) {
+function fixture({ passes, recovered = false, enabled = true, incident = false }) {
   const writes = [],
     records = [],
     tests = [];
@@ -37,13 +37,12 @@ function fixture({ passes, approved = true, enabled = true, incident = false }) 
     thread: '123',
     version: 1,
     publish: true,
-    ...(incident ? { incident: { evidence: { sha: 'deployed' } } } : {}),
+    ...(incident ? { incident: { evidence: { sha: 'deployed' }, recovered } } : {}),
   };
   const worker = createWorker({
     models: {
       execute: async (_, prompt) =>
         JSON.stringify(prompt.includes('paths') ? { paths: [path] } : { edits: [regression, change] }),
-      approve: async () => approved,
     },
     git: {
       repo: 'qa/sample',
@@ -93,11 +92,11 @@ test('일반 작업은 배포본 없이 검증하고, 장애 수정은 배포본
   assert.equal(incident.records[0].artifactId, incident.writes[0][3]);
 });
 
-test('검증 실패, 재현 불가, Gemini 보류, 관찰 모드에서는 PR을 만들지 않는다', async () => {
+test('검증 실패, 재현 불가, 발행 직전 복구, 관찰 모드에서는 PR을 만들지 않는다', async () => {
   for (const options of [
     { passes: [false] },
     { incident: true, passes: [true, true] },
-    { passes: [true], approved: false },
+    { incident: true, recovered: true, passes: [true, false, true, false, true] },
   ]) {
     const f = fixture(options);
     await assert.rejects(f.run());
@@ -169,22 +168,15 @@ test('종단 흐름: 자연어 요청 → 모델 전환 → 검증 → 같은 Dr
   const { openStore } = await import('../store.js');
   const store = openStore(':memory:');
   t.after(() => store.close());
-  const actions = ['change', 'review', 'change'],
-    executed = [],
+  const executed = [],
     prIds = [];
   const models = {
-    decide: async (_, provider) => ({
-      action: actions.shift(),
-      provider: provider || 'openai',
-      reason: '근거 확인',
-      pr: 0,
-    }),
+    select: (provider) => provider || 'openai',
     execute: async (provider, prompt) => {
       executed.push(provider);
       if (prompt.includes('변경점만')) return '실패 조건 확인';
       return JSON.stringify(prompt.includes('paths') ? { paths: [path] } : { edits: [change] });
     },
-    approve: async () => true,
   };
   const work = createWorker({
     models,

@@ -1,10 +1,49 @@
 # Discord 작업 봇
 
-일반 요청과 장애 분석을 스레드 단위로 처리한다. [#14](https://github.com/safori-team/safori-qa/issues/14)의 첫 구현이다. QA 콘솔 Lambda와 분리해 **상시 실행되는 Node.js 프로세스 한 개와 영속 디스크**에서 실행한다. 기존 deploy 워크플로는 이 봇을 배포하지 않는다.
+지정한 Discord 채널과 그 아래 스레드에서 질문에 답하고 장애 알림을 분석한다
+
+봇은 영속 디스크가 있는 호스트에서 Node.js 프로세스 하나로 실행한다
+QA 콘솔의 Lambda 배포 워크플로와 별도로 봇을 배포한다
+
+## 채널에서 호출하기
+
+지정한 채널과 하위 스레드에서 누구나 `@`를 입력하고 목록에서 [봇을 선택해 멘션](https://docs.discord.com/developers/reference#message-formatting)할 수 있다
+추가 지시, 대기 요청, 상태 확인과 중단을 포함해 매번 봇을 직접 멘션한다
+봇 이름을 글자로만 적거나 답장에 자동으로 붙은 멘션만 있으면 응답하지 않는다
+
+| 봇 멘션 뒤에 입력할 내용 | 동작 |
+| --- | --- |
+| `Grafana 분석해 줘` | 등록된 환경과 경로의 활성 알림을 심각도별로 요약 |
+| `로그인 실패 시나리오를 정리해 줘` | 기본 실행기에 질문 전달 |
+| `Claude로 실패 조건을 검토해 줘` | 지정한 실행기에 질문 전달 |
+| `핵심만 세 줄로 정리해 줘` | 같은 작성자의 진행 중인 Codex 답변에 추가 지시 전달 |
+| `대기: 그다음에는 체크리스트로 정리해 줘` | 앞선 요청이 끝나면 처리 |
+| `진행 상황` 또는 `멈춰 줘` | 모델을 호출하지 않고 현재 작업 확인 또는 중단 |
+
+일반 멤버의 질문은 작성자별로 분리하고 기존 작업 이력이나 비공개 저장소를 전달하지 않는다
+`DISCORD_USERS`에 등록한 사용자는 저장소 작업과 후속 대화를 이어갈 수 있다
+봇, 웹훅, 시스템 메시지와 같은 ID의 재전송은 제외한다
+
+### 처리 중에 보낸 메시지
+
+- 기본 동작은 즉시 전달이며 `바로:`를 붙여도 같다
+- Codex로 답변이나 검토 의견을 작성하는 중이면 같은 스레드에서 같은 작성자가 보낸 후속 지시를 [`turn/steer`](https://learn.chatgpt.com/docs/app-server#steer-an-active-turn)로 보낸다
+  실행 중인 턴 ID와 서버가 수락한 ID가 일치해야 전달 완료를 알린다
+- 다른 모델을 지정하거나 실행기가 중간 입력을 지원하지 않으면 새 질문에 바로 별도로 답한다
+  원래 작업과 PR 상태는 유지한다
+- `대기:` 또는 `[대기]`로 시작하는 요청은 순서대로 처리한다
+  일반 멤버가 답변을 기다리는 중에 다음 질문을 대기시키면 본인이 요청한 직전 답변만 이어받는다
+  저장소 조회와 변경, 자동 장애 작업은 같은 작업을 덮어쓰지 않도록 앞선 작업이 끝난 뒤 실행한다
+- 작업 소유자나 운영자가 중단하면 진행 중인 실행과 대기 요청을 함께 취소한다
+  이미 전송한 외부 요청은 되돌리지 않는다
+  중단한 작업은 `재개해 줘`를 보낸 뒤 할 일을 적는다
 
 ## 먼저 읽기 전용으로 시작
 
-1. 비공개 작업 채널에만 접근 가능한 Discord 봇을 설치한다. 개발자 포털에서 [Message Content Intent](https://docs.discord.com/developers/events/gateway#message-content-intent)를 활성화한다. 채널 보기, 메시지 기록 읽기, 메시지 전송, 스레드에 메시지 보내기가 필요하다. 봇이 스레드를 만들 때는 공개 스레드 생성 권한도 필요하다. 공개 스레드는 상위 채널을 볼 수 있는 사람이 열람할 수 있다.
+1. 비공개 작업 채널에 접근 가능한 Discord 봇을 설치한다
+   채널 보기, 메시지 기록 읽기, 메시지 전송, 스레드에 메시지 보내기 권한이 필요하다
+   봇이 공개 스레드를 만들 때는 공개 스레드 생성 권한도 필요하며 상위 채널을 볼 수 있는 사람이 해당 스레드를 열람할 수 있다
+   [봇이 멘션된 메시지의 본문](https://docs.discord.com/developers/events/gateway#message-content-intent)은 Message Content Intent 없이 읽을 수 있다
 2. Node 22.13 이상에서 아래 명령을 실행한다. 개인 키 파일은 저장소 밖에 둔다.
 
 ```sh
@@ -14,15 +53,20 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-3. `.env`에 봇 토큰, 서버 ID, 상위 텍스트 채널 ID, 허용한 Discord 사용자 ID 목록(`DISCORD_USERS`, 쉼표 구분)을 지정한다. Gemini의 API 키·모델 ID를 지정하고 아래에서 실행 방식을 고른다. 판단 모델은 Gemini다. 다른 제공자로 자동 우회하지 않는다.
-4. `node --env-file=.env main.js`를 실행한다. 시스템 서비스라면 환경변수를 주입하고 `npm start`로 실행해도 된다. 작업 디렉터리는 `bot/`이다. 중복 인스턴스를 띄우지 않는다.
-5. 허용된 채널 아래 봇이 볼 수 있는 스레드에서 “로그인 실패를 검증할 시나리오를 정리해 줘”라고 입력한다. “Claude로 실패 조건도 검토해 줘”, “어디까지 됐어?”, “작업 멈춰 줘”, “재개해 줘”, “이 작업은 끝내자”로 이어간다. 채널 본문에서 새 스레드를 자동 생성하려면 전용 채널에서만 `ALLOW_CHANNEL_REQUESTS=true`를 사용한다.
+3. `.env`에 `DISCORD_TOKEN`, `DISCORD_GUILD_ID`, `DISCORD_CHANNEL_ID`를 입력하고 아래 실행기 중 하나 이상을 설정한다
+4. `node --env-file=.env main.js`로 시작한다
+   서비스에서 환경변수를 주입하면 `bot/`에서 `npm start`로 실행한다
+5. 채널과 스레드에서 봇을 멘션한 뒤 `Grafana 분석해 줘`를 보내 응답을 확인한다
 
-슬래시 명령과 멘션은 필요 없다. 봇·웹훅·시스템·중복 메시지는 제외한다. 먼저 메시지를 보낸 작업 소유자 또는 운영자가 중단·재개·종료할 수 있다. 중단은 이미 전송한 외부 요청을 되돌리지 않는다. 재개 후에는 다음 지시를 보낸다. 장애의 인수와 종료는 `DISCORD_OPERATORS`에 지정한 당직자가 담당한다. 이 ID들도 `DISCORD_USERS`에 포함해야 한다.
+`DISCORD_USERS`, `DISCORD_OPERATORS`, `DISCORD_WRITERS`에는 사용자 ID를 쉼표로 구분해 넣는다
+작업 변경 권한이 있는 사람과 운영자는 `DISCORD_USERS`에도 포함한다
+운영자는 장애를 인수하고 복구 신호를 받은 장애를 종료할 수 있다
 
-### 개인 구독으로 실행하기
+### 실행기 설정
 
-예제는 두 구독을 함께 사용한다. 봇을 실행하는 OS 계정에서 각 CLI에 직접 로그인한다. `DISCORD_USERS`에는 본인의 사용자 ID 하나만 넣고 혼자 사용하는 비공개 채널을 지정한다. 로그인한 호스트가 켜져 있어야 한다. 인증 파일과 토큰을 복사하거나 공유하지 않는다.
+봇이 요청 종류와 실행기를 직접 정한다
+기본 실행기는 OpenAI이며 Claude만 활성화하면 Claude를 사용한다
+요청한 모델을 쓸 수 없으면 설정 확인을 안내한다
 
 | 실행기 | 환경변수 | 최초 로그인 | 로그인 확인 |
 | --- | --- | --- | --- |
@@ -30,12 +74,23 @@ chmod 600 .env
 | [Claude 구독](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) | `ANTHROPIC_MODE=claude` | `claude auth login --claudeai` | `claude auth status --json`에서 `authMethod`가 `claude.ai`이고 구독 종류가 표시되는지 확인 |
 
 - Codex 구독의 기본값은 `CODEX_MODEL=gpt-6.3-astra`, `CODEX_REASONING_EFFORT=medium`이다. 모델과 추론 강도(`low`, `medium`, `high`, `xhigh`)를 바꿀 때는 구독에서 지원하는 조합을 지정하고 봇을 재시작한다. 진행 안내에 실제 전달하는 설정이 표시된다.
-- 구독을 쓰는 실행기의 API용 키와 API용 모델 ID는 비워 둔다. Gemini 판단용 키와 모델 ID는 계속 필요하다. “클로드로 검토해 줘”, “코덱스로 원인을 정리해 줘”처럼 지정할 수 있다. 지정하지 않으면 Gemini가 활성화된 실행기 중에서 선택한다.
-- 봇은 매번 로그인 상태를 확인한다. Codex는 읽기 전용으로, Claude Code는 `--safe-mode`, `--restricted`, `--strict-mcp-config`, `--tools ""`를 지원하는 버전으로 실행한다. Claude에는 표준 입력으로 자료를 전달하고 세션을 저장하지 않는다. GitHub 검증과 발행은 봇이 별도로 처리한다.
-- 인증 확인이나 실행에 실패하면 해당 작업을 보류한다. 봇은 API 키로 재시도하지 않는다. Claude 계정에서 [Usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)를 활성화했다면 구독 한도를 넘긴 사용량이 별도 과금될 수 있다. 구독 한도 내에서만 쓰려면 계정의 Settings → Usage에서 이 옵션을 끈다.
-- 한쪽을 사용하지 않으려면 해당 모드 변수를 삭제하고 키와 모델 ID도 비워 둔다. 기존 설정과의 호환을 위해 모드를 생략하거나 `api`로 지정하면 해당 서비스의 키와 모델 ID가 모두 있을 때만 API를 사용한다. OpenAI는 `OPENAI_API_KEY`와 `OPENAI_MODEL`, Anthropic은 `ANTHROPIC_API_KEY`와 `ANTHROPIC_MODEL`을 사용한다. 실행기는 최소 하나 필요하다.
+- 구독 모드는 봇을 실행하는 OS 계정에서 직접 로그인하고 해당 실행기의 API 키와 API용 모델 ID를 비워 둔다
+  인증 파일과 토큰은 공유하지 않는다
+- Codex의 중간 입력에는 전용 `CODEX_HOME`과 `codex app-server`를 사용한다
+  사용자 `config.toml`이 있거나 파일 선택과 패치 생성처럼 정해진 형식의 응답이 필요하면 `codex exec --ignore-user-config`로 격리 실행한다
+- Codex는 읽기 전용으로 실행하고 Claude Code에는 `--safe-mode`, `--restricted`, `--strict-mcp-config`, `--tools ""`를 적용한다
+  구독 인증과 실행에 실패해도 API 키로 재시도하지 않는다
+- API 모드는 실행 방식에 `api`를 지정하고 `OPENAI_API_KEY`와 `OPENAI_MODEL` 또는 `ANTHROPIC_API_KEY`와 `ANTHROPIC_MODEL`을 넣는다
+  사용하지 않는 실행기는 모드, 키, 모델 ID를 모두 비워 둔다
 
-**데이터 경계** — 허용된 사람의 메시지는 잡담 분류에도 Gemini로 전송될 수 있다. 최근 8회 대화와 선택한 코드·PR 변경점이 외부 모델에 전달될 수 있다. 정규식 필터는 일부 인증값과 개인정보만 인식한다. 실사용자 데이터나 로그 원문, 비밀값을 입력하지 않는다. 모든 참여자가 대상 저장소와 결과를 볼 수 있는 전용 채널만 사용한다. DB와 백업 접근을 제한한다. 완료된 작업과 중복 방지·판단 기록은 30일 후 정리한다. 제공자별 사용량 한도는 각 계정에도 설정한다.
+### 데이터와 사용량
+
+채널 멤버가 호출하면 봇에 연결한 실행기의 사용량이 차감되므로 팀 채널에는 팀에서 사용할 수 있는 계정과 한도를 설정한다
+Claude 계정의 [Usage credits](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)를 활성화하면 구독 한도를 넘긴 사용량이 과금될 수 있다
+
+등록한 사용자의 최근 대화 8회와 선택한 코드나 PR 변경점이 외부 모델로 전달될 수 있다
+모든 참여자에게 열람 권한이 있는 전용 채널을 사용하고 개인정보, 원본 로그와 인증값을 입력하지 않는다
+DB와 백업의 접근을 제한하며 완료된 작업과 중복 방지 기록, 처리 기록은 30일 후 정리한다
 
 ## GitHub 검토 및 변경
 
@@ -67,7 +122,9 @@ docker image inspect --format '{{.Id}}' safori-qa-verify:local
 - `/grafana`는 각 alert의 fingerprint, startsAt, status, labels(env, route, severity)를 사용한다. [Grafana HMAC 서명](https://grafana.com/docs/grafana/latest/alerting/configure-notifications/manage-contact-points/integrations/webhook-notifier/)에 `GRAFANA_SECRET`, 서명 헤더 `X-Grafana-Alerting-Signature`, 시각 헤더 `X-Grafana-Timestamp`를 지정한다. 오류율 임계값은 Grafana에서 설정한다.
 - 환경별로 봇·채널·저장소·DB를 분리한다. `ALERT_ENVIRONMENTS`에 수신할 환경명만 열거하고, `ALERT_ROUTES`에 실제 endpoint나 route를 정제된 라우트 이름으로 매핑한다. 같은 환경·라우트의 열린 장애는 한 스레드로 묶는다. Grafana의 resolved 신호와 담당자의 종료 지시가 필요하다.
 - `LOKI_URL`은 query_range 전체 주소, `LOKI_SELECTOR`는 고정 스트림 선택자, `LOKI_AUTH`는 읽기 전용 Authorization 값이다. 이벤트의 `labels.trace_id` 또는 `contexts.api.trace_id`로 10분 내 로그를 조회한다. 스트림 라벨 `deployment_environment`와 `service_version`(40자리 Git SHA), JSON 로그의 `trace_id`, `route`(매핑 후 이름), `status`, `stacktrace`가 필요하다. 일치한 Java 프레임과 SHA만 모델로 보낸다. 실제 앱과 서버에서 이 필드를 수집하도록 설정해야 한다.
-- `AUTO_FIX=false`가 기본이다. 켜도 근거가 없으면 조사만 수행한다. 자동 수정은 새 회귀 테스트 파일을 요구한다. 배포본과 기준 커밋에서 기존 테스트 통과, 새 테스트 실패, 패치 적용 후 전체 통과를 검사한다. 실제 발행에는 별도로 `PUBLISH_DRAFT=true`와 Gemini의 동일 검증 ID 승인이 필요하다.
+- `AUTO_FIX=false`가 기본이며 자동 수정은 근거가 있을 때만 수행한다
+  새 회귀 테스트로 배포본과 기준 커밋에서 실패를 재현하고 수정 후 전체 테스트를 검증한다
+  자동 장애 요청은 검증까지만 수행하며 Draft PR 발행은 `PUBLISH_DRAFT=true`인 저장소에서 변경 권한이 있는 담당자가 요청한다
 - 별도 호스트에서 `node --env-file=.probe.env probe.js`를 실행한다. 이 프로세스에는 `PROBE_URL`, `PROBE_RECEIVER`(수신기의 /grafana HTTPS URL), `GRAFANA_SECRET`, `ALERT_ENV`, 예비 알림용 `PAGE_WEBHOOK`만 제공한다. 봇의 라우트 매핑에 `"health":"health"`를 포함한다. 30초마다 점검하고 3회 연속 실패면 봇과 독립적으로 예비 알림을 전송한다. 20회 연속 성공 후 복구 신호를 보낸다. 봇에도 `PAGE_WEBHOOK`을 설정하면 P1 미인수 5분 후 재호출한다. 단일 지점 점검이므로 운영 전 다중 지점 확인이 필요하다.
 
 ## 검증과 제한
@@ -91,7 +148,13 @@ TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","pat
 
 ### 아웃바운드 모니터링
 
-아래 조회용 토큰을 설정하면 웹훅 수신과 독립적으로 60초마다 HTTPS로 읽는다. 환경과 경로 매핑은 웹훅 방식과 동일하다. Discord 당직자 ID와 `INCIDENT_REPOSITORY`를 먼저 설정한다. 두 소스는 독립적으로 동작한다.
+수동 Grafana 조회에는 `GRAFANA_URL`, `GRAFANA_READ_TOKEN`, `ALERT_ENVIRONMENTS`, `ALERT_ROUTES`가 필요하다
+`Grafana 분석해 줘`는 등록된 경로에 해당하는 활성 알림을 P1부터 건수순으로 최대 10개 항목까지 표시한다
+대시보드 전체나 원본 로그를 조회하지 않으며 자동 장애를 생성하거나 복구 처리하지 않는다
+모델이나 저장소가 응답하지 않아도 조회할 수 있다
+
+운영자 ID와 `ALERT_ENV`, `INCIDENT_REPOSITORY`를 지정해 자동 장애 수신을 구성하면 60초마다 HTTPS로 조회한다
+환경과 경로는 웹훅과 같은 기준으로 선별한다
 
 - Sentry는 `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_READ_TOKEN`(내부 통합의 Project Read)을 사용한다. 최근 5분, 최대 100개 오류의 환경·라우트·상태 태그를 확인한다. 같은 이벤트 ID는 재처리하지 않는다.
 - Grafana Cloud는 `GRAFANA_URL=https://<stack>.grafana.net`과 `GRAFANA_READ_TOKEN`(알림 및 데이터 소스 조회 가능한 서비스 계정)을 쓴다. Grafana 관리 활성 알림만 읽는다. Asserts 알림은 `MONITOR_SERVICE`와 service, asserts_env, asserts_request_context 매핑이 일치해야 한다. 알림이 목록에서 사라져도 자동 복구로 간주하지 않는다. 복구 확인이 필요하면 서명된 웹훅을 병행한다.
@@ -105,7 +168,8 @@ Java 17 검증 이미지는 신뢰할 수 있는 Gradle 8.11.1 서버의 build.g
 
 ## Cloudflare 상태 조회
 
-`DISCORD_OPERATORS`에 등록한 허용 사용자가 스레드에서 “클라우드플레어 상태 확인해 줘”라고 입력하면 봇이 직접 조회한다. 이 조회는 Gemini나 Codex로 보내지 않는다. 대화에 적힌 URL은 호출하지 않는다.
+운영자가 봇을 멘션해 `클라우드플레어 상태 확인해 줘`라고 요청하면 모델을 거치지 않고 등록한 대상만 조회한다
+메시지에 적힌 URL은 호출하지 않는다
 
 - `CLOUDFLARE_CHECK_HOSTS`에 공개 호스트명만 쉼표로 구분해 최대 5개 등록한다. [Cloudflare DNS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)의 A 레코드 응답과 HTTPS 루트의 HEAD 상태 코드, CF-Ray 헤더 유무를 확인한다. 리디렉션은 따라가지 않는다. 루트에 페이지가 없는 서비스는 정상이어도 404를 반환할 수 있다.
 - [터널 상태 조회](https://developers.cloudflare.com/api/resources/zero_trust/subresources/tunnels/subresources/cloudflared/methods/get/)가 필요하면 대상 계정의 Cloudflare Tunnel Read 권한만 부여한 API 토큰을 `CLOUDFLARE_TUNNEL_READ_TOKEN`에 저장하고 `CLOUDFLARE_ACCOUNT_ID`와 `CLOUDFLARE_TUNNEL_ID`를 지정한다. 커넥터 실행 토큰이나 개인 CLI 로그인은 사용하지 않는다. Discord에는 요약 상태만 보낸다.

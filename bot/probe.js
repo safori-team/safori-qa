@@ -1,4 +1,4 @@
-// 별도 호스트에서 실행한다. Gateway·Gemini가 멈춰도 당직 알림을 보낸다.
+// 별도 호스트에서 실행한다. Discord나 실행 모델이 멈춰도 당직 알림을 보낸다
 import { createHmac, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 

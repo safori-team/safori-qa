@@ -1,6 +1,8 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { withCli } from './cli.js';
+import { codexTurn } from './codex-server.js';
 
 export function codexSettings(env) {
   const model = env.CODEX_MODEL || 'gpt-6.3-astra';
@@ -10,12 +12,18 @@ export function codexSettings(env) {
   return { model, effort };
 }
 
-export function runCodex(env, system, input, signal) {
+export function runCodex(env, system, input, signal, onSteer) {
   const { model, effort } = codexSettings(env);
   return withCli('codex', env, signal, async (invoke, cwd) => {
     const { stdout, stderr } = await invoke(['login', 'status']);
     const login = stdout + stderr;
     if (!/^Logged in using ChatGPT\s*$/im.test(login)) throw new Error('codex login');
+    const instructions = system + '\n제공된 JSON 자료만 사용한다. 파일 및 외부 도구 접근 금지.';
+    // app-server는 --ignore-user-config가 없으므로 사용자 설정이 있는 홈은 격리 실행을 유지한다
+    const home = env.CODEX_HOME || join(env.HOME || '', '.codex');
+    if (onSteer && !existsSync(join(home, 'config.toml'))) {
+      return codexTurn({ env, cwd, signal, model, effort, instructions, request: input, onSteer });
+    }
     const output = join(cwd, 'answer.txt');
     const args = [
       'exec',
@@ -46,7 +54,7 @@ export function runCodex(env, system, input, signal) {
       output,
       '-',
     ];
-    await invoke(args, system + '\n제공된 JSON 자료만 사용한다. 파일 및 외부 도구 접근 금지.\n' + input);
+    await invoke(args, instructions + '\n' + input);
     return readFile(output, 'utf8');
   });
 }

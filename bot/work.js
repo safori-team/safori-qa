@@ -32,12 +32,12 @@ export function editFiles(edits, sources, snapshot, prefixes) {
 }
 
 export function createWorker({ models, git, verify, publishEnabled }) {
-  return async ({ task, decision, request, signal, checkpoint, record }) => {
+  return async ({ task, decision, request, signal, checkpoint, record, onSteer }) => {
     const { provider, action } = decision;
-    const exec = (prompt, data) => models.execute(provider, prompt, data, signal);
+    const exec = (prompt, data, steer) => models.execute(provider, prompt, data, signal, steer);
     const data = { request, history: task.history, incident: task.incident?.evidence, repo: git?.repo };
     if (action === 'answer' && !decision.pr && !task.pr && !task.reviewNumber) {
-      return exec('자료 범위에서 요청에 답하고 실제로 확인하지 못한 사항은 밝혀라.', data);
+      return exec('자료 범위에서 요청에 답하고 실제로 확인하지 못한 사항은 밝혀라.', data, onSteer);
     }
     if (!git) return '저장소가 연결되지 않아 코드 조회와 변경을 보류했습니다.';
     const number = decision.pr || task.pr?.number || task.reviewNumber;
@@ -45,10 +45,14 @@ export function createWorker({ models, git, verify, publishEnabled }) {
       if (!number) return '검토할 PR 번호를 알려 주세요.';
       const pr = await git.review(number, signal);
       task.reviewNumber = number;
-      const answer = await exec('제공된 변경점만 검토하고 문제 위치와 테스트 근거를 설명하라.', {
-        ...data,
-        pr,
-      });
+      const answer = await exec(
+        '제공된 변경점만 검토하고 문제 위치와 테스트 근거를 설명하라.',
+        {
+          ...data,
+          pr,
+        },
+        onSteer,
+      );
       return (
         git.repo +
         ' #' +
@@ -70,10 +74,14 @@ export function createWorker({ models, git, verify, publishEnabled }) {
         }),
       );
       const sources = await git.files(snapshot, selected.paths, signal);
-      const result = await exec('선택한 코드만 근거로 답하라. 파일 경로와 확인 범위를 적어라.', {
-        ...data,
-        sources,
-      });
+      const result = await exec(
+        '선택한 코드만 근거로 답하라. 파일 경로와 확인 범위를 적어라.',
+        {
+          ...data,
+          sources,
+        },
+        onSteer,
+      );
       return git.repo + ' · ' + snapshot.sha.slice(0, 8) + '\n' + result;
     }
     if (action !== 'change' || !verify) return '검증 환경이 연결되지 않아 변경을 보류했습니다.';
@@ -141,8 +149,9 @@ export function createWorker({ models, git, verify, publishEnabled }) {
         JSON.stringify(output.edits).slice(0, 900)
       );
     }
-    if (!(await models.approve({ ...evidence, request }, signal))) throw new Error('decision denied');
     signal.throwIfAborted();
+    checkpoint();
+    if (task.incident?.recovered) throw new Error('recovered');
     task.pr = await git.publish(task, snapshot, changes, artifactId, signal, (pending) => {
       task.pending = pending;
       checkpoint();

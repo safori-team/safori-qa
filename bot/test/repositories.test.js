@@ -41,7 +41,7 @@ test('PR 대상이 없으면 질문하고 답으로 고른 저장소를 고정�
   const tasks = createTasks({
     store,
     repositories: fake(),
-    models: { decide: async () => ({ action: 'review', provider: 'openai', reason: '확인', pr: 3 }) },
+    models: { select: () => 'openai' },
     discord: { send: (id, s) => out.push(s) },
     work: async ({ task }) => {
       runs.push(task.repo);

@@ -8,7 +8,7 @@ import { createWorker } from './work.js';
 import { registry } from './repositories.js';
 import { github } from './github.js';
 import { dockerVerifier } from './verify.js';
-import { monitoring, configureLoki } from './monitoring.js';
+import { monitoring, configureLoki, grafanaReader } from './monitoring.js';
 import { cloudflareReader } from './cloudflare.js';
 import { createAlerts } from './alerts.js';
 
@@ -22,15 +22,13 @@ const ids = (value) =>
 const config = {
   guild: env.DISCORD_GUILD_ID,
   channel: env.DISCORD_CHANNEL_ID,
-  allowRoot: env.ALLOW_CHANNEL_REQUESTS === 'true',
   users: ids(env.DISCORD_USERS),
   writers: ids(env.DISCORD_WRITERS),
   operators: ids(env.DISCORD_OPERATORS),
 };
-if (!env.DISCORD_TOKEN || !config.guild || !config.channel || !config.users.length)
-  throw new Error('Discord configuration');
+if (!env.DISCORD_TOKEN || !config.guild || !config.channel) throw new Error('Discord configuration');
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
   allowedMentions: { parse: [], repliedUser: false },
 });
 const store = openStore(env.TASK_DB ?? './data/tasks.sqlite');
@@ -54,11 +52,12 @@ const discord = {
     const thread = message.thread ?? (await message.startThread({ name: 'QA 작업 ' + id.slice(-6) }));
     return thread.id;
   },
+  async replyRoot(id, content) {
+    return (await root.messages.fetch(id)).reply(content);
+  },
   async send(id, content) {
     const thread = await client.channels.fetch(id).catch(() => null);
     if (thread?.isThread() && thread.parentId === config.channel) return thread.send(content);
-    // 스레드를 만들기 전 요청자에게 보내는 입력 오류
-    if (!thread && config.allowRoot) return (await root.messages.fetch(id)).reply(content);
     throw new Error('invalid thread');
   },
   async alert(title) {
@@ -85,6 +84,7 @@ const tasks = createTasks({
   repo: git?.repo,
   repositories,
   readCloudflare: cloudflareReader(env),
+  readGrafana: grafanaReader(env),
   openaiLabel: codex ? `Codex · ${codex.model} · ${codex.effort}` : 'OpenAI',
   autoFix: env.AUTO_FIX === 'true',
 });
@@ -115,7 +115,11 @@ client.once(Events.ClientReady, async () => {
       }
     }, 60000).unref();
   }
-  const pollEnabled = !!(env.SENTRY_READ_TOKEN || env.GRAFANA_READ_TOKEN);
+  // 운영자가 없는 채널에서도 봇을 멘션해 Grafana를 수동 조회할 수 있다
+  const pollEnabled = !!(
+    env.SENTRY_READ_TOKEN ||
+    (env.GRAFANA_READ_TOKEN && env.ALERT_ENV && config.operators.length)
+  );
   if (env.ALERT_PORT || pollEnabled) {
     if (
       !env.ALERT_ENV ||
@@ -165,7 +169,4 @@ client.on(Events.MessageCreate, async (message) => {
   }
 });
 client.on(Events.Error, () => console.error('Gateway connection error'));
-client.on(Events.ShardDisconnect, (event) => {
-  if (event.code === 4014) console.error('Check the Message Content intent in the Discord developer portal.');
-});
 await client.login(env.DISCORD_TOKEN);

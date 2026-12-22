@@ -10,8 +10,6 @@ import { intent } from '../policy.js';
 const settings = {
   ANTHROPIC_MODE: 'claude',
   DISCORD_USERS: '123',
-  GEMINI_API_KEY: 'test',
-  GEMINI_MODEL: 'test',
   DISCORD_TOKEN: 'test',
   ANTHROPIC_AUTH_TOKEN: 'test',
   CLAUDE_CODE_OAUTH_TOKEN: 'test',
@@ -49,29 +47,22 @@ if (args.slice(-3).join(' ') === 'auth status --json') {
   return { ...settings, HOME: home, PATH: home + delimiter + process.env.PATH };
 }
 
-test('Claude 단독 구독에도 Discord 본인 ID 하나와 Gemini 설정이 필요하다', () => {
-  assert.doesNotThrow(() => createModels(settings));
-  for (const users of ['', '123,456', '*', undefined]) {
-    assert.throws(() => createModels({ ...settings, DISCORD_USERS: users }), /Discord/);
-  }
+test('Claude만 설정해도 요청을 직접 실행하며 사용할 수 없는 모델은 거절한다', () => {
+  const models = createModels(settings);
+  assert.equal(models.select(), 'claude');
+  assert.throws(() => models.select('openai'), /provider/);
   assert.throws(() => createModels({ ...settings, ANTHROPIC_MODE: 'typo' }), /ANTHROPIC_MODE/);
-  assert.throws(() => createModels({ ...settings, GEMINI_MODEL: '' }), /model configuration/);
 });
 
 test('두 구독을 연결하면 사용자가 지정한 Claude가 도구 없이 표준 입력으로 실행된다', async (t) => {
   const env = await fakeCli(t);
   const models = createModels({ ...env, OPENAI_MODE: 'codex' });
   const data = { request: '클로드로 요약해 줘 $(echo hello)\n--tools Bash' };
-  const fetch = t.mock.method(globalThis, 'fetch', async (url, opts) => {
-    assert.match(url, /^https:\/\/generativelanguage\.googleapis\.com\//);
-    const schema = JSON.parse(opts.body).generationConfig.responseJsonSchema;
-    assert.deepEqual(schema.properties.provider.enum, ['openai', 'claude']);
-    const decision = { action: 'answer', provider: 'openai', reason: '요약', question: '', pr: 0 };
-    return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(decision) }] } }] });
-  });
-  const decision = await models.decide(data, intent(data.request).provider, signal);
-  assert.equal(decision.provider, 'claude');
-  const answer = await models.execute(decision.provider, '요약', data, signal);
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('외부 분류 호출'));
+  assert.equal(models.select(), 'openai');
+  const provider = models.select(intent(data.request).provider);
+  assert.equal(provider, 'claude');
+  const answer = await models.execute(provider, '요약', data, signal);
   const { args, input, cwd, keys } = JSON.parse(answer);
   assert.deepEqual(JSON.parse(input), data);
   assert.ok(!args.join(' ').includes(data.request));
@@ -84,8 +75,8 @@ test('두 구독을 연결하면 사용자가 지정한 Claude가 도구 없이 
     '--no-session-persistence',
   ])
     assert.ok(args.includes(flag));
-  assert.ok(!keys.some((k) => /CLAUDE|ANTHROPIC|CODEX|GEMINI|DISCORD/.test(k)));
-  assert.equal(fetch.mock.callCount(), 1);
+  assert.ok(!keys.some((k) => /CLAUDE|ANTHROPIC|CODEX|DISCORD/.test(k)));
+  assert.equal(fetch.mock.callCount(), 0);
   await assert.rejects(access(cwd), { code: 'ENOENT' });
 });
 
