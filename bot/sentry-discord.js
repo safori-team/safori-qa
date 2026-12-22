@@ -2,10 +2,17 @@ import { inbound, intent, scrub } from './policy.js';
 
 const environments = new Set(['alpha', 'user-dev', 'care-dev', 'development']);
 const productionEnvironments = new Set(['prod', 'production', 'user-prod', 'care-prod']);
+const testFlightEnvironments = new Set(['user-testflight-alpha', 'care-testflight-alpha']);
 const id = /^\d{16,20}$/;
 const isProd = /(?:^|[^a-z])(?:prod(?:uction)?|운영)(?:$|[^a-z])/iu;
 const isDev = /(?:^|[^a-z])(?:alpha|dev(?:elopment)?|개발)(?:$|[^a-z])/iu;
 const groupLifetime = 24 * 60 * 60 * 1000;
+
+// TestFlight 알림은 운영 채널에 오지만 앱이 연결하는 서버는 alpha다.
+function alertScope(production, card) {
+  if (!production) return 'alpha';
+  return testFlightEnvironments.has(card.environment) ? 'testflight-alpha' : 'prod';
+}
 
 export function sentryDiscordSettings(env) {
   const parse = (value) =>
@@ -65,14 +72,20 @@ export function sentryCard(message, config) {
     .filter((f) => /^environment$/i.test(f.name?.trim()))
     .map((f) => f.value?.trim().toLowerCase());
   const production = config.production.has(message.channelId);
+  const testFlight = production && testFlightEnvironments.has(labels[0]);
   const allowed = production ? productionEnvironments : environments;
-  if (labels.some((label) => !allowed.has(label))) return;
+  if (labels.some((label) => (testFlight ? label !== labels[0] : !allowed.has(label)))) return;
   const title = card.title || '';
   const description = card.description || '';
   const text = [title, description, card.footer?.text, message.content, ...fields.map((f) => f.value)].join(
     '\n',
   );
-  if (production ? isDev.test(text) : isProd.test(text)) return;
+  if (testFlight) {
+    // Sentry 규칙명에도 같은 라벨과 '운영'이 들어간다. 다른 환경 표시는 계속 거부한다.
+    const label = new RegExp('\\b' + labels[0] + '\\b', 'giu');
+    const rest = text.replace(label, '');
+    if (isDev.test(rest) || /\bprod(?:uction)?\b/iu.test(rest)) return;
+  } else if (production ? isDev.test(text) : isProd.test(text)) return;
   const status =
     Number(/(?:status code\s*|HTTP\s+|→\s*)([45]\d\d)\b/i.exec(title + '\n' + description)?.[1]) || null;
   const error =
@@ -149,7 +162,6 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     if (!production && !config.channels.has(channel)) return;
     const event = inbound(message, { guild: config.guild, channel, users: [], writers: [], operators: [] });
     if (!event || !store.hasAlert(thread.id) || store.seen('discord:' + event.id)) return;
-    const environment = production ? 'prod' : 'alpha';
     let context = store.alertChat(thread.id);
     if (!context) {
       // 이전 버전에서 만든 스레드는 접수 이력과 Sentry 원문을 함께 검증한다.
@@ -158,11 +170,13 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
       const parsed = sentryCard(original, config);
       if (!parsed) return;
       const { issue, production: scope, ...card } = parsed;
+      const environment = alertScope(scope, card);
       const group = store.discordGroup([config.guild, config.host, environment, issue].join(':'));
       if (group && group.thread !== thread.id) return;
       context = { channel, environment, card };
       store.saveAlertChat(thread.id, context);
     }
+    const environment = alertScope(production, context.card);
     if (context.channel !== channel || context.environment !== environment) return;
     const { text, actor } = event;
     if (!text) return thread.send('이 알림에 대해 궁금한 내용을 멘션과 함께 적어 주세요.');
@@ -232,9 +246,9 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     return true;
   }
 
-  async function open(message, key, card, environment) {
+  async function open(message, key, card, environment, metricsEnv) {
     const group = store.discordGroup(key);
-    const channels = environment === 'prod' ? config.production : config.channels;
+    const channels = environment === 'alpha' ? config.channels : config.production;
     if (
       group &&
       channels.has(group.channel) &&
@@ -250,7 +264,7 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
       'Sentry 수신 · ' +
         describe(card) +
         '\nGrafana 활성 알림과 최근 1시간 ' +
-        environment +
+        metricsEnv +
         ' HTTP 응답을 확인하고 있어요',
     );
     store.startDiscordGroup(key, message.channelId, thread.id, receipt?.id);
@@ -263,13 +277,14 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     const parsed = sentryCard(message, config);
     if (!parsed) return;
     const { issue, production, ...card } = parsed;
-    const environment = production ? 'prod' : 'alpha';
+    const environment = alertScope(production, card);
+    const metricsEnv = environment === 'prod' ? 'prod' : 'alpha';
     const key = [config.guild, config.host, environment, issue].join(':');
     const event = 'sentry-discord:' + message.id;
     if (store.seen(event)) return;
     // 동시 수신에도 첫 스레드가 확정될 때까지만 같은 이슈의 처리를 직렬화한다.
     const previous = opening.get(key) ?? Promise.resolve();
-    const pending = previous.catch(() => {}).then(() => open(message, key, card, environment));
+    const pending = previous.catch(() => {}).then(() => open(message, key, card, environment, metricsEnv));
     opening.set(key, pending);
     let thread;
     try {
@@ -283,10 +298,10 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     if (!thread) return;
     try {
       const querySignal = AbortSignal.timeout(40000);
-      const readers = production ? productionReaders : { readGrafana, readHttp };
+      const readers = metricsEnv === 'prod' ? productionReaders : { readGrafana, readHttp };
       const [active, http] = await Promise.all([
         summary(readers?.readGrafana, querySignal),
-        httpCounts(readers?.readHttp, querySignal, environment),
+        httpCounts(readers?.readHttp, querySignal, metricsEnv),
       ]);
       const context = { ...card, active, http };
       const detail = active + '\n' + http;
@@ -301,10 +316,10 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
           (busy ? '' : detail + '\n') + '알림과 집계를 대조해 원인과 확인할 항목을 분석하고 있어요',
         );
         const prompt = [
-          (production ? '운영' : '개발') +
+          (environment === 'testflight-alpha' ? 'TestFlight 알파' : production ? '운영' : '개발') +
             ' 환경의 Sentry 알림을 분석한다. 확인한 사실, 가능한 원인, 즉시 조치, 수정안과 검증 방법을 짧게 한국어로 작성한다.',
           '주어진 HTTP 집계와 활성 알림은 ' +
-            environment +
+            metricsEnv +
             ' 전체의 참고 자료다. 개별 요청의 결과나 인과관계로 단정하지 않는다. 빈 집계로 복구를 단정하지 않는다.',
           'login과 mismatch가 모두 true일 때만 비밀번호 불일치로 판단한다. 상태만으로 경로나 오류 코드를 추측하지 않는다.',
           '저장소, 계정, 사용자, 원본 로그, 개별 요청에 접근하거나 변경했다고 말하지 않는다. 자격 증명을 묻거나 링크를 쓰지 않는다.',

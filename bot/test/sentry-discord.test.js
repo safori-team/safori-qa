@@ -251,6 +251,47 @@ test('운영 채널은 신뢰한 Sentry 운영 카드만 받고 개발 환경이
   }
 });
 
+function testFlight(message, label = 'user-testflight-alpha') {
+  const alert = message.embeds[0];
+  alert.fields[0].value = label;
+  alert.footer = { text: 'TestFlight 운영 오류 알림 (' + label + ')' };
+  return message;
+}
+
+test('운영 채널에서 두 TestFlight 앱의 명시된 환경만 허용하고 다른 환경이 섞이면 거부한다', (t) => {
+  const f = fixture(t);
+  for (const label of ['user-testflight-alpha', 'care-testflight-alpha']) {
+    const event = testFlight(f.message(prod1), label);
+    assert.equal(sentryCard(event, combined)?.environment, label);
+    assert.equal(sentryCard({ ...event, channelId: c1 }, combined), undefined);
+    assert.equal(sentryCard({ ...event, webhookId: 'fake' }, combined), undefined);
+    for (const content of ['user-dev', '개발', 'alpha', 'care-prod', 'production'])
+      assert.equal(sentryCard({ ...event, content }, combined), undefined);
+    event.embeds[0].fields.push({ name: 'environment', value: 'production' });
+    assert.equal(sentryCard(event, combined), undefined);
+    event.embeds[0].fields = [];
+    assert.equal(sentryCard(event, combined), undefined);
+  }
+  assert.equal(sentryCard(testFlight(f.message(prod1), 'other-testflight-alpha'), combined), undefined);
+});
+
+test('TestFlight는 alpha 지표로 첫 스레드만 분석하고 멘션에 답하며 운영·개발 이슈와 분리한다', async (t) => {
+  const f = fixture(t);
+  await f.handle(testFlight(f.message(prod1)));
+  await f.handle(testFlight(f.message(prod2, '10000000000000005')));
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.data.length, 1);
+  assert.match(f.sent[0], /user-testflight-alpha.*400[\s\S]*alpha HTTP/);
+  assert.match(f.data[0].http, /Tempo · alpha/);
+  assert.match(f.edits[0][1], /2건/);
+  await f.handle(mention(f, '<@42> 재현하려면?', 'tf1'));
+  assert.equal(f.data[1].card.environment, 'user-testflight-alpha');
+  assert.match(f.data[1].analysis, /분석 완료/);
+  await f.handle(f.message(prod1, '10000000000000006'));
+  await f.handle(f.message(c1, '10000000000000007'));
+  assert.equal(f.starts.length, 3);
+});
+
 test('동시에 수신한 같은 운영 이슈는 첫 알림만 분석하고 건수를 갱신하며 개발 이슈와 분리한다', async (t) => {
   const f = fixture(t, {
     productionReaders: {
