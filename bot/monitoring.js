@@ -185,9 +185,13 @@ export function sentryReader(env, store) {
     if (!env.ALERT_PORT) return async () => 'Sentry 웹훅 수신이 꺼져 있습니다\n' + missing;
     // 수신 설정만으로는 웹훅 도착 여부를 알 수 없으므로 봇에 남은 기록만 집계한다
     return async () => {
-      const count = store.sentryCount(Date.now() - 86400000);
+      const since = Date.now() - 86400000;
+      const count = store.sentryCount(since);
+      const cards =
+        env.DISCORD_SENTRY_CHANNELS && store.discordSentryCount ? store.discordSentryCount(since) : null;
       return [
-        `Sentry · 최근 24시간 동안 봇에 기록된 알림 ${count}건`,
+        ...(cards === null ? [] : ['Discord Sentry · 최근 24시간 동안 접수한 알림 ' + cards + '건']),
+        `Sentry 웹훅 · 최근 24시간 동안 봇에 기록된 알림 ${count}건`,
         count
           ? '환경과 경로 필터를 통과한 HTTP 5xx 및 네트워크 오류 알림 기준입니다'
           : '기록이 없어 실제 오류 여부는 알 수 없습니다\n웹훅 전달 내역과 수신 조건을 확인해 주세요',

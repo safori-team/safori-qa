@@ -68,7 +68,7 @@ export async function runWorkflow({
   async function snapshotForTask() {
     if (!snapshot) {
       if (!git) throw new Error('repository required');
-      phase('feature.snapshot', '기준 커밋과 허용된 파일 확인');
+      await phase('feature.snapshot', '기준 커밋과 허용된 파일 확인');
       snapshot = await git.snapshot(task, signal);
       if (!snapshot.entries.length) throw new Error('no files');
       listing = pathList(snapshot);
@@ -148,7 +148,7 @@ export async function runWorkflow({
   for (const name of requested) {
     if (!Object.hasOwn(monitoring, name) || !tools.has(name)) continue;
     const tool = tools.get(name);
-    phase(name, tool.title);
+    await phase(name, tool.title);
     await tool.run({ tool: name });
   }
   if (requiresCode) await snapshotForTask();
@@ -222,7 +222,7 @@ export async function runWorkflow({
       const key = JSON.stringify(call);
       if (used.has(key)) throw new Error('repeated tool');
       used.add(key);
-      phase(call.tool, tool.title);
+      await phase(call.tool, tool.title);
       await tool.run(call);
       continue;
     }

@@ -12,6 +12,7 @@ import { monitoring, configureLoki, grafanaReader, sentryReader } from './monito
 import { httpMetricsReader } from './tempo.js';
 import { cloudflareReader } from './cloudflare.js';
 import { createAlerts } from './alerts.js';
+import { sentryDiscord, sentryDiscordSettings } from './sentry-discord.js';
 
 process.umask(0o077);
 const env = process.env;
@@ -28,8 +29,13 @@ const config = {
   operators: ids(env.DISCORD_OPERATORS),
 };
 if (!env.DISCORD_TOKEN || !config.guild || !config.channel) throw new Error('Discord configuration');
+const sentryConfig = sentryDiscordSettings(env);
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    ...(sentryConfig ? [GatewayIntentBits.MessageContent] : []),
+  ],
   allowedMentions: { parse: [], repliedUser: false },
 });
 const store = openStore(env.TASK_DB ?? './data/tasks.sqlite');
@@ -77,6 +83,9 @@ const discord = {
     }
   },
 };
+const readGrafana = grafanaReader(env);
+const readHttp = httpMetricsReader(env);
+const handleSentry = sentryDiscord({ config: sentryConfig, store, models, readGrafana, readHttp });
 const tasks = createTasks({
   store,
   discord,
@@ -85,8 +94,8 @@ const tasks = createTasks({
   repo: git?.repo,
   repositories,
   readCloudflare: cloudflareReader(env),
-  readGrafana: grafanaReader(env),
-  readHttp: httpMetricsReader(env),
+  readGrafana,
+  readHttp,
   readSentry: sentryReader(env, store),
   openaiLabel: codex ? `Codex · ${codex.model} · ${codex.effort}` : 'OpenAI',
   autoFix: env.AUTO_FIX === 'true',
@@ -168,6 +177,7 @@ client.once(Events.ClientReady, async () => {
 client.on(Events.MessageCreate, async (message) => {
   if (!root) return;
   try {
+    if (message.author?.bot) return await handleSentry(message);
     await tasks.receive(inbound(message, config));
   } catch {
     console.error('Discord task processing failed');

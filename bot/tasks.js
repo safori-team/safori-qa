@@ -341,13 +341,17 @@ export function createTasks({
           record,
           readers: job.readers,
           requested: job.requested,
-          phase: (name, title) => {
+          phase: async (name, title) => {
             stage = title;
             task.reason = title;
             checkpoint();
             if (change && task.incident?.recovered) throw new Error('recovered');
-            if (name === 'feature.publish') job.publishing = true;
             record({ action: 'step', name });
+            await reply('진행 중 · ' + title);
+            signal.throwIfAborted();
+            checkpoint();
+            if (change && task.incident?.recovered) throw new Error('recovered');
+            if (name === 'feature.publish') job.publishing = task.publish;
           },
           onSteer: (steer) => {
             job.steer = steer;

@@ -78,7 +78,7 @@ export function createWorker({ models, git, verify, publishEnabled }) {
     if (task.pr && decision.pr && decision.pr !== task.pr.number) throw new Error('different PR');
     if (review || (action === 'change' && number && !task.pr)) {
       if (!number) return '검토할 PR 번호를 알려 주세요';
-      phase('feature.review', 'PR 변경점 확인');
+      await phase('feature.review', 'PR 변경점 확인');
       data.pr = await git.review(number, signal);
       if (review) task.reviewNumber = number;
     }
@@ -113,11 +113,11 @@ export function createWorker({ models, git, verify, publishEnabled }) {
     if (action !== 'change') return output.answer;
     if (!verify) return '격리 검증 환경이 없어 코드 조사와 수정안만 제공합니다\n' + output.answer;
     const { snapshot, sources } = output;
-    phase('feature.patch', '변경 범위와 원문 확인');
+    await phase('feature.patch', '변경 범위와 원문 확인');
     const changes = editFiles(output.edits, sources, snapshot, git.prefixes);
     const check = (sha, files) => verify({ sha, sources, changes: files, signal });
     if (task.incident) {
-      phase('verify.regression', '배포본과 기준 브랜치에서 장애 재현');
+      await phase('verify.regression', '배포본과 기준 브랜치에서 장애 재현');
       const deployed = task.incident.evidence.sha;
       const regression = Object.fromEntries(Object.entries(changes).filter(([path]) => testFile(path)));
       if (
@@ -131,7 +131,7 @@ export function createWorker({ models, git, verify, publishEnabled }) {
         if (!(await check(sha, {})) || (await check(sha, regression))) throw new Error('not reproduced');
       }
     }
-    phase('verify.tests', '변경 후 격리 테스트 실행');
+    await phase('verify.tests', '변경 후 격리 테스트 실행');
     if (!(await check(snapshot.sha, changes))) throw new Error('tests failed');
     signal.throwIfAborted();
     const paths = Object.keys(changes);
@@ -161,8 +161,9 @@ export function createWorker({ models, git, verify, publishEnabled }) {
       );
     }
     signal.throwIfAborted();
-    phase('feature.publish', '검증한 변경을 Draft PR로 발행');
+    await phase('feature.publish', '검증한 변경을 Draft PR로 발행');
     checkpoint();
+    if (!task.publish) return '격리 검증 통과 · 요청에 따라 PR 발행을 생략했습니다';
     if (task.incident?.recovered) throw new Error('recovered');
     task.pr = await git.publish(
       task,

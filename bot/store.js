@@ -27,6 +27,10 @@ export function openStore(path) {
           "SELECT count(*) AS total FROM events WHERE id GLOB 'alert:sentry:*:false' AND received >= ?",
         )
         .get(since).total,
+    discordSentryCount: (since) =>
+      db
+        .prepare("SELECT count(*) AS total FROM events WHERE id GLOB 'sentry-discord:*' AND received >= ?")
+        .get(since).total,
     published: () =>
       db
         .prepare(

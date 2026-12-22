@@ -183,6 +183,26 @@ docker image inspect --format '{{.Id}}' safori-qa-verify:local
 
 ## 장애 수신과 외부 점검
 
+### Discord의 Sentry 알림
+
+alpha에서 `DISCORD_SENTRY_CHANNELS`에 개발 채널 ID를 쉼표로 구분해 넣고 `DISCORD_SENTRY_AUTHOR_ID`에 Sentry 봇의 사용자 ID를 지정한다
+두 설정을 비우면 기존 작업 채널과 웹훅만 사용한다
+Discord Developer Portal에서 [Message Content Intent](https://docs.discord.com/developers/events/gateway#message-content-intent)을 활성화하고 지정한 채널에서 봇에 읽기, 공개 스레드 생성, 스레드 전송 권한을 부여한다
+
+등록된 서버와 채널에 지정한 봇이 올리는 새 메시지 중 `https://<SENTRY_ORG>.sentry.io/issues/<숫자>` 링크가 있는 카드만 처리한다
+운영 표시가 있는 카드, 일반 메시지, 다른 봇과 웹훅 메시지는 무시한다
+과거 메시지는 일괄 처리하지 않고 한 메시지는 한 번만 처리한다
+알림 채널을 추가해도 일반 명령과 저장소 접근 권한은 늘어나지 않는다
+
+원문에 연결된 스레드에 수신 사실, Grafana 활성 알림과 최근 1시간 alpha HTTP 집계, AI 분석 결과나 실패 사유를 차례로 남긴다
+AI 분석은 두 건씩 진행하며 대기 중인 알림도 자동으로 처리한다
+오류 유형과 확인된 상태, 환경 등 정해진 항목만 추출하고 원본 메시지, 요청 본문, 계정 정보와 이슈 링크는 모델에 전달하지 않는다
+로그인 요청과 HTTP 400, 오류 코드 4053이 함께 확인될 때만 비밀번호 불일치로 분류한다
+Discord 카드만으로 코드 수정이나 PR 발행을 시작하지 않는다
+저장소를 다루는 기존 작업은 실제 수행하는 조회, 수정, 검증, 발행 단계를 해당 작업 스레드에 알린다
+
+### 웹훅과 외부 점검
+
 - `ALERT_PORT`를 설정하면 봇 준비 후 기본적으로 루프백에서만 수신한다. Docker 내부의 터널에서 접근하려면 전용 네트워크에서만 `ALERT_HOST=0.0.0.0`을 지정하고 호스트 포트를 게시하지 않는다. TLS 프록시를 앞에 두고 아래 두 POST 경로만 전달한다. 본문은 512 KB까지 허용한다. 원본 본문을 로그에 남기지 않는다.
 - `/sentry`는 Issue Alert의 `data.event`에서 `event_id`, `environment`, `tags.endpoint`, `tags.http_status`를 읽는다. [Sentry-Hook-Signature](https://docs.sentry.io/integrations/integration-platform/webhooks/)를 `SENTRY_SECRET`으로 검사한다.
 - Sentry 내부 통합의 Client Secret을 `SENTRY_SECRET`에, 대상 프로젝트의 숫자 ID를 `SENTRY_PROJECT_ID`에 넣는다. 외부 인터페이스에서 Sentry를 수신할 때 프로젝트 ID는 필수다. 통합의 Webhook URL에 HTTPS 수신 주소와 `/sentry` 경로를 등록하고 Alert Rule Action을 활성화한다. 해당 프로젝트의 개발 환경에만 이 통합을 Issue Alert 액션으로 추가한다.

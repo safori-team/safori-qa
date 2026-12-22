@@ -152,6 +152,19 @@ test('명시한 두 서비스의 결과를 확보하고 AI가 추가로 경로 �
     'feature.publish',
   ]);
   assert.deepEqual(f.calls, ['grafana', 'sentry', 'snapshot', path, 'verify', 'publish']);
+  assert.deepEqual(
+    f.sent.filter((line) => line.startsWith('진행 중 · ')),
+    [
+      '진행 중 · Grafana 알림 확인',
+      '진행 중 · Sentry 오류 확인',
+      '진행 중 · 기준 커밋과 허용된 파일 확인',
+      '진행 중 · 기능 관련 파일 검색',
+      '진행 중 · 기능 관련 소스 확인',
+      '진행 중 · 변경 범위와 원문 확인',
+      '진행 중 · 변경 후 격리 테스트 실행',
+      '진행 중 · 검증한 변경을 Draft PR로 발행',
+    ],
+  );
   assert.deepEqual(f.inputs[0].observed, { grafana: 'Grafana 활성 알림 1건', sentry: 'Sentry 수신 0건' });
   assert.deepEqual(
     f.inputs[0].tools.map((v) => v.tool),
