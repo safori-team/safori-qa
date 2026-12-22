@@ -72,10 +72,15 @@ export function checkYaml(text, role) {
   if (!ROLES.includes(role)) errors.push(`역할은 ${ROLES.join(' · ')} 중 하나예요`);
   if (!text.trim()) errors.push('YAML 을 입력해 주세요');
   if (text.length > YAML_LIMIT) errors.push(`YAML 은 ${YAML_LIMIT.toLocaleString()}자까지 쓸 수 있어요`);
-  const appId = text.match(/^appId:\s*["']?([\w.]+)/m)?.[1];
-  if (!appId) errors.push('맨 위에 appId 를 써 주세요');
+  const lines = text.split(/\r?\n/);
+  const separator = lines.findIndex(line => /^---(?:[ \t]+#.*)?[ \t]*$/.test(line));
+  const header = separator < 0 ? lines : lines.slice(0, separator);
+  const appIds = header.filter(line => /^appId[ \t]*:/.test(line));
+  const appId = appIds[0]?.match(/^appId:[ \t]+(["']?)([\w.-]+)\1(?:[ \t]+#.*)?[ \t]*$/)?.[2];
+  if (appIds.length > 1) errors.push('appId 는 한 번만 써 주세요');
+  else if (!appId) errors.push('맨 위에 appId 를 써 주세요');
   else if (APP_IDS[role] && appId !== APP_IDS[role]) errors.push(`${role} 시나리오의 appId 는 ${APP_IDS[role]} 이어야 해요`);
-  if (!/^---\s*$/m.test(text)) errors.push("appId 아래에 '---' 줄이 필요해요");
+  if (separator < 0) errors.push("appId 아래에 '---' 줄이 필요해요");
   return { role: ROLES.includes(role) ? role : null, errors };
 }
 
