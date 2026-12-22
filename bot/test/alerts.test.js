@@ -54,6 +54,7 @@ test('Sentry와 Grafana 웹훅 서명, 오래된 알림, 원문 미노출', asyn
   await once(server, 'listening');
   const url = 'http://127.0.0.1:' + server.address().port;
   const body = JSON.stringify({
+    action: 'triggered',
     data: {
       event: {
         event_id: 'id',
@@ -74,7 +75,10 @@ test('Sentry와 Grafana 웹훅 서명, 오래된 알림, 원문 미노출', asyn
     }),
     401,
   );
-  assert.equal(await post('/sentry', { 'sentry-hook-signature': sign(body) }), 202);
+  assert.equal(
+    await post('/sentry', { 'sentry-hook-resource': 'event_alert', 'sentry-hook-signature': sign(body) }),
+    202,
+  );
   assert.equal(calls[0][0], 'thread');
   assert.ok(!JSON.stringify(calls).includes('private'));
 });
@@ -166,4 +170,45 @@ test('Loki의 OTel 속성에서 동일 요청만 확인하고 배포 SHA가 없�
   assert.equal((await evidence(event, env)).frame, 'com.safori.Ex.run(Ex.java:100)');
   stream.trace_id = 'a'.repeat(32);
   assert.equal((await evidence(event, env)).frame, undefined);
+});
+
+test('Sentry Issue Alert의 원문, 프로젝트, 이벤트 종류를 검증하고 재전송은 무시한다', async (t) => {
+  const { server, calls, env, store } = fixture(t);
+  env.SENTRY_PROJECT_ID = '123';
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const trace = 'a'.repeat(32);
+  const event = {
+    event_id: 'example',
+    project: 123,
+    environment: 'dev',
+    tags: [
+      ['endpoint', 'GET /stats'],
+      ['http_status', '502'],
+    ],
+    contexts: { trace: { trace_id: trace } },
+  };
+  async function send({ project = 123, action = 'triggered', resource = 'event_alert', extra = '' } = {}) {
+    const body = JSON.stringify({ action, data: { event: { ...event, project } } });
+    const signature = createHmac('sha256', env.SENTRY_SECRET).update(body).digest('hex');
+    const response = await fetch('http://127.0.0.1:' + server.address().port + '/sentry', {
+      method: 'POST',
+      body: body + extra,
+      headers: { 'sentry-hook-resource': resource, 'sentry-hook-signature': signature },
+    });
+    return response.status;
+  }
+  assert.equal(await send({ extra: ' ' }), 401);
+  assert.equal(await send({ project: 999 }), 204);
+  assert.equal(await send({ project: null }), 204);
+  assert.equal(await send({ resource: 'issue' }), 204);
+  assert.equal(await send({ action: 'resolved' }), 204);
+  assert.equal(calls.length, 0);
+  assert.equal(await send(), 202);
+  assert.equal(await send(), 202);
+  assert.deepEqual(
+    calls.map(([kind]) => kind),
+    ['thread', 'request'],
+  );
+  assert.equal(store.get('thread-id').incident.evidence.level, 'WATCH');
 });

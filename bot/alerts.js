@@ -27,7 +27,7 @@ export function normalize(source, data, env) {
     const id = item.id ?? (item.fingerprint && item.startsAt && item.fingerprint + ':' + item.startsAt);
     if (!id) return [];
     const resolved = source === 'grafana' && item.status === 'resolved';
-    const trace = labels.trace_id ?? event?.contexts?.api?.trace_id;
+    const trace = labels.trace_id ?? event?.contexts?.api?.trace_id ?? event?.contexts?.trace?.trace_id;
     const level = source === 'sentry' ? 'WATCH' : labels.severity === 'P1' ? 'P1' : 'P2';
     return [
       {
@@ -186,7 +186,16 @@ export function createAlerts({ env, store, discord, tasks, collect = evidence })
               req.headers['x-grafana-timestamp'] ?? '',
             );
       if (!ok) return res.writeHead(401).end();
-      const alerts = normalize(req.url.slice(1), JSON.parse(raw), env);
+      const payload = JSON.parse(raw);
+      if (req.url === '/sentry') {
+        const isIssueAlert =
+          req.headers['sentry-hook-resource'] === 'event_alert' && payload.action === 'triggered';
+        const project = payload.data?.event?.project;
+        if (!isIssueAlert || (env.SENTRY_PROJECT_ID && String(project) !== env.SENTRY_PROJECT_ID)) {
+          return res.writeHead(204).end();
+        }
+      }
+      const alerts = normalize(req.url.slice(1), payload, env);
       try {
         await Promise.all(alerts.map(receive));
       } catch {

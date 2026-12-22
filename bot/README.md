@@ -59,8 +59,10 @@ docker image inspect --format '{{.Id}}' safori-qa-verify:local
 
 ## 장애 수신과 외부 점검
 
-- `ALERT_PORT`를 설정하면 봇 준비 후 루프백에서만 수신한다. TLS 프록시를 앞에 두고 아래 두 POST 경로만 전달한다. 본문은 512 KB까지 허용한다. 원본 본문을 로그에 남기지 않는다.
+- `ALERT_PORT`를 설정하면 봇 준비 후 기본적으로 루프백에서만 수신한다. Docker 내부의 터널에서 접근하려면 전용 네트워크에서만 `ALERT_HOST=0.0.0.0`을 지정하고 호스트 포트를 게시하지 않는다. TLS 프록시를 앞에 두고 아래 두 POST 경로만 전달한다. 본문은 512 KB까지 허용한다. 원본 본문을 로그에 남기지 않는다.
 - `/sentry`는 Issue Alert의 `data.event`에서 `event_id`, `environment`, `tags.endpoint`, `tags.http_status`를 읽는다. [Sentry-Hook-Signature](https://docs.sentry.io/integrations/integration-platform/webhooks/)를 `SENTRY_SECRET`으로 검사한다.
+- Sentry 내부 통합의 Client Secret을 `SENTRY_SECRET`에, 대상 프로젝트의 숫자 ID를 `SENTRY_PROJECT_ID`에 넣는다. 외부 인터페이스에서 Sentry를 수신할 때 프로젝트 ID는 필수다. 통합의 Webhook URL에 HTTPS 수신 주소와 `/sentry` 경로를 등록하고 Alert Rule Action을 활성화한다. 해당 프로젝트의 개발 환경에만 이 통합을 Issue Alert 액션으로 추가한다.
+- [Issue Alert](https://docs.sentry.io/integrations/integration-platform/webhooks/issue-alerts/)의 `event_alert` 리소스와 `triggered` 액션만 처리한다. 서명이 틀리면 401, 서명은 맞지만 다른 프로젝트나 이벤트면 204, 처리한 요청은 202로 응답한다. 환경·경로·상태 필터를 통과하지 않은 이벤트와 재전송은 202여도 새 스레드를 만들지 않는다. 웹훅만 사용할 때는 `SENTRY_READ_TOKEN`을 비워 둔다.
 - `/grafana`는 각 alert의 fingerprint, startsAt, status, labels(env, route, severity)를 사용한다. [Grafana HMAC 서명](https://grafana.com/docs/grafana/latest/alerting/configure-notifications/manage-contact-points/integrations/webhook-notifier/)에 `GRAFANA_SECRET`, 서명 헤더 `X-Grafana-Alerting-Signature`, 시각 헤더 `X-Grafana-Timestamp`를 지정한다. 오류율 임계값은 Grafana에서 설정한다.
 - 환경별로 봇·채널·저장소·DB를 분리한다. `ALERT_ENVIRONMENTS`에 수신할 환경명만 열거하고, `ALERT_ROUTES`에 실제 endpoint나 route를 정제된 라우트 이름으로 매핑한다. 같은 환경·라우트의 열린 장애는 한 스레드로 묶는다. Grafana의 resolved 신호와 담당자의 종료 지시가 필요하다.
 - `LOKI_URL`은 query_range 전체 주소, `LOKI_SELECTOR`는 고정 스트림 선택자, `LOKI_AUTH`는 읽기 전용 Authorization 값이다. 이벤트의 `labels.trace_id` 또는 `contexts.api.trace_id`로 10분 내 로그를 조회한다. 스트림 라벨 `deployment_environment`와 `service_version`(40자리 Git SHA), JSON 로그의 `trace_id`, `route`(매핑 후 이름), `status`, `stacktrace`가 필요하다. 일치한 Java 프레임과 SHA만 모델로 보낸다. 실제 앱과 서버에서 이 필드를 수집하도록 설정해야 한다.
@@ -88,7 +90,7 @@ TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","pat
 
 ### 아웃바운드 모니터링
 
-`ALERT_PORT`를 비우고 아래 항목을 설정하면 60초마다 HTTPS로 읽는다. 환경과 경로 매핑은 웹훅 방식과 동일하다. Discord 당직자 ID와 `INCIDENT_REPOSITORY`를 먼저 설정한다. 두 소스는 독립적으로 동작한다.
+아래 조회용 토큰을 설정하면 웹훅 수신과 독립적으로 60초마다 HTTPS로 읽는다. 환경과 경로 매핑은 웹훅 방식과 동일하다. Discord 당직자 ID와 `INCIDENT_REPOSITORY`를 먼저 설정한다. 두 소스는 독립적으로 동작한다.
 
 - Sentry는 `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_READ_TOKEN`(내부 통합의 Project Read)을 사용한다. 최근 5분, 최대 100개 오류의 환경·라우트·상태 태그를 확인한다. 같은 이벤트 ID는 재처리하지 않는다.
 - Grafana Cloud는 `GRAFANA_URL=https://<stack>.grafana.net`과 `GRAFANA_READ_TOKEN`(알림 및 데이터 소스 조회 가능한 서비스 계정)을 쓴다. Grafana 관리 활성 알림만 읽는다. Asserts 알림은 `MONITOR_SERVICE`와 service, asserts_env, asserts_request_context 매핑이 일치해야 한다. 알림이 목록에서 사라져도 자동 복구로 간주하지 않는다. 복구 확인이 필요하면 서명된 웹훅을 병행한다.

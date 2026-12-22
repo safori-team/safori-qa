@@ -123,7 +123,13 @@ client.once(Events.ClientReady, async () => {
       throw new Error('alert configuration');
     JSON.parse(env.ALERT_ROUTES);
     const alerts = createAlerts({ env, store, discord, tasks });
-    if (env.ALERT_PORT) alerts.server.listen(Number(env.ALERT_PORT), '127.0.0.1');
+    if (env.ALERT_PORT) {
+      const host = env.ALERT_HOST || '127.0.0.1';
+      if (!['127.0.0.1', '0.0.0.0'].includes(host)) throw new Error('invalid alert host');
+      if (env.SENTRY_SECRET && host === '0.0.0.0' && !/^\d+$/.test(env.SENTRY_PROJECT_ID ?? ''))
+        throw new Error('Sentry project ID required');
+      alerts.server.listen(Number(env.ALERT_PORT), host);
+    }
     if (pollEnabled) {
       const poll = monitoring(env, alerts.receive);
       let busy = false;
