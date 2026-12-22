@@ -1,9 +1,13 @@
 schemaVersion: '2.2'
-description: alpha에서 Discord 봇 이미지를 교체하고 시작 실패 시 기존 컨테이너를 복구한다
+description: alpha에서 실행 중인 Discord 봇을 교체하고 연결 실패 시 기존 컨테이너를 복구한다
 parameters:
   ImageDigest:
     type: String
     allowedPattern: '^sha256:[0-9a-f]{64}$'
+    interpolationType: ENV_VAR
+  CurrentContainer:
+    type: String
+    allowedValues: [safori-ai]
     interpolationType: ENV_VAR
 mainSteps:
   - name: deployBot
@@ -12,69 +16,108 @@ mainSteps:
       timeoutSeconds: '330'
       runCommand:
         - |
-          #!/bin/bash
-          set -euo pipefail
+          #!/bin/sh
+          set -eu
           umask 077
-          fail() { echo "$1" >&2; exit 1; }
-          [[ "$SSM_ImageDigest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail '잘못된 이미지 다이제스트'
-          name=safori-qa-discord-bot
-          base=/opt/safori-qa-discord-bot
-          label=com.safori.bot=alpha
-          exec 9>"/run/lock/$name.lock"
-          flock -n 9 || fail '다른 배포가 진행 중'
-          [[ -f "$base/config/bot.env" && -d "$base/state" ]] || fail '봇 설정과 상태 디렉터리 확인 필요'
-          [[ "$(stat -c %u "$base/state")" == 1000 ]] || fail '상태 디렉터리 소유자 확인 필요'
+          exec 9>/run/lock/safori-qa-discord-bot.lock
+          flock -n 9 || { echo '다른 배포가 진행 중' >&2; exit 1; }
+          exec python3 - <<'PY'
+          import json, os, re, subprocess, tempfile, time
 
-          # 같은 이름의 다른 서비스나 이전 복구 작업을 덮어쓰지 않는다
-          old=$(docker ps -aq --filter "name=^/$name$")
-          active=$(docker ps -q --filter "label=$label" --filter status=running)
-          pending=$(docker ps -aq --filter "name=^/$name[.](next|previous)$")
-          [[ "$old" == "$active" && -z "$pending" ]] || fail '기존 컨테이너 이름과 배포 상태 확인 필요'
-          export AWS_DEFAULT_REGION=ap-northeast-2
-          account=$(aws sts get-caller-identity --query Account --output text)
-          registry="$account.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com"
-          image="$registry/$name@$SSM_ImageDigest"
-          export DOCKER_CONFIG
-          DOCKER_CONFIG=$(mktemp -d)
-          candidate=
-          renamed=false
-          cleanup() {
-            result=$?
-            rm -f "$DOCKER_CONFIG/config.json" || true
-            rmdir "$DOCKER_CONFIG" || true
-            if [[ -n "$candidate" ]]; then
-              docker rm -f "$candidate"
-              if [[ -n "$old" ]]; then
-                if [[ "$renamed" == true ]]; then docker rename "$old" "$name"; fi
-                docker start "$old"
-              fi
-            fi
-            exit "$result"
-          }
-          trap cleanup EXIT
-          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
-          timeout 150 docker pull "$image"
-          candidate=$(docker create --name "$name.next" --label "$label" \
-            --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
-            --mount "type=bind,src=$base/config,dst=/config,readonly" \
-            --mount "type=bind,src=$base/state,dst=/state" \
-            --env TASK_DB=/state/tasks.sqlite "$image")
-          if [[ -n "$old" ]]; then docker stop --time 20 "$old"; fi
-          docker start "$candidate"
-          for attempt in {1..45}; do
-            [[ -n "$(docker ps -q --filter "id=$candidate" --filter status=running)" ]] || fail '새 봇 종료'
-            if docker logs "$candidate" 2>&1 | grep -F 'Discord task bot ready. Draft publishing:' >/dev/null; then
-              if [[ -n "$old" ]]; then
-                docker rename "$old" "$name.previous"
-                renamed=true
-              fi
-              docker rename "$candidate" "$name"
-              docker update --restart unless-stopped "$candidate"
-              candidate=
-              if [[ -n "$old" ]]; then docker rm "$old"; fi
-              exit 0
-            fi
-            sleep 2
-          done
-          echo 'Discord 연결 확인 시간 초과' >&2
-          exit 1
+          name = os.environ["SSM_CurrentContainer"]
+          digest = os.environ["SSM_ImageDigest"]
+          repo = "safori-qa-discord-bot"
+          if name != "safori-ai" or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit("잘못된 배포 대상")
+
+          def docker(*args):
+              stderr = subprocess.DEVNULL if args[0] == "logs" else None
+              return subprocess.check_output(["docker", *args], text=True, stderr=stderr).strip()
+
+          def inspect(container):
+              return json.loads(docker("inspect", "--type", "container", container))[0]
+
+          def mounts(info):
+              return {m["Destination"]: (m["Type"], m["RW"], m["Source"]) for m in info["Mounts"]}
+
+          def homes(info):
+              return sorted(e for e in info["Config"]["Env"] if e.startswith(("HOME=", "CODEX_HOME=")))
+
+          # 기존 봇이 실행 중인 호스트에서만 교체한다
+          current = inspect(name)
+          old = current["Id"]
+          host = current["HostConfig"]
+          network = host["NetworkMode"]
+          required = {"/config": ("bind", False), "/state": ("bind", True),
+                      "/etc/ssl/certs/ca-certificates.crt": ("bind", False)}
+          if (current["State"]["Status"] != "running" or current["Config"]["User"] != "1000:1000"
+                  or not host["ReadonlyRootfs"] or host["PortBindings"] or host["AutoRemove"]
+                  or host["RestartPolicy"]["Name"] != "unless-stopped"
+                  or not re.fullmatch(r"safori-[a-z0-9-]+", network)
+                  or set(current["NetworkSettings"]["Networks"]) != {network}
+                  or {k: v[:2] for k, v in mounts(current).items()} != required):
+              raise SystemExit("기존 봇의 실행 설정 확인 필요")
+          if (docker("ps", "-q", "--filter", f"name=^/{name}-before-")
+                  or docker("ps", "-aq", "--filter", f"name=^/({name}[.]next|{repo}([.].*)?)$")):
+              raise SystemExit("다른 봇 또는 미완료 배포 확인 필요")
+
+          os.environ["AWS_DEFAULT_REGION"] = "ap-northeast-2"
+          account = subprocess.check_output(["aws", "sts", "get-caller-identity", "--query", "Account",
+                                             "--output", "text"], text=True).strip()
+          registry = f"{account}.dkr.ecr.ap-northeast-2.amazonaws.com"
+          image = f"{registry}/{repo}@{digest}"
+          with tempfile.TemporaryDirectory() as config:
+              auth = subprocess.check_output(["aws", "ecr", "get-login-password"])
+              subprocess.run(["docker", "--config", config, "login", "--username", "AWS",
+                              "--password-stdin", registry], input=auth, check=True)
+              subprocess.run(["docker", "--config", config, "pull", image], timeout=150, check=True)
+
+          # 설정과 인증서는 읽기 전용으로, 상태는 쓰기 가능하게 그대로 연결한다
+          options = ["--name", name + ".next", "--volumes-from", old, "--network", network,
+                     "--user", "1000:1000", "--read-only", "--cap-drop", "ALL",
+                     "--security-opt", "no-new-privileges"]
+          tmpfs = host.get("Tmpfs") or {}
+          tmpfs.setdefault("/tmp", "rw,nosuid,nodev,noexec,size=64m,mode=1777")
+          for path, flags in tmpfs.items():
+              options += ["--tmpfs", path + (":" + flags if flags else "")]
+          for key, flag in [("Memory", "--memory"), ("MemorySwap", "--memory-swap"),
+                            ("PidsLimit", "--pids-limit"), ("CpuShares", "--cpu-shares")]:
+              if host.get(key):
+                  options += [flag, str(host[key])]
+          if host.get("NanoCpus"):
+              options += ["--cpus", str(host["NanoCpus"] / 1_000_000_000)]
+          if host.get("Init"):
+              options.append("--init")
+
+          candidate = docker("create", *options, image)
+          stopped = renamed = False
+          try:
+              staged = inspect(candidate)
+              if mounts(staged) != mounts(current) or homes(staged) != homes(current):
+                  raise SystemExit("새 컨테이너의 마운트 또는 로그인 경로 불일치")
+              live = inspect(name)
+              if live["Id"] != old or live["State"]["Status"] != "running":
+                  raise SystemExit("배포 도중 기존 봇 상태가 변경됨")
+              docker("stop", "--time", "20", old)
+              stopped = True
+              docker("rename", old, f"{name}-before-{int(time.time())}")
+              renamed = True
+              docker("rename", candidate, name)
+              docker("start", candidate)
+              for _ in range(45):
+                  if inspect(candidate)["State"]["Status"] != "running":
+                      raise SystemExit("새 봇 종료")
+                  if "Discord task bot ready. Draft publishing:" in docker("logs", "--tail", "100", candidate):
+                      docker("update", "--restart", "unless-stopped", candidate)
+                      break
+                  time.sleep(2)
+              else:
+                  raise SystemExit("Discord 연결 확인 시간 초과")
+          except BaseException:
+              docker("rm", "-f", candidate)
+              if renamed:
+                  docker("rename", old, name)
+              if stopped:
+                  docker("start", old)
+              raise
+          PY

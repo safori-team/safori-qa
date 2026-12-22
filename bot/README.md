@@ -169,17 +169,18 @@ Java 17 검증 이미지는 신뢰할 수 있는 Gradle 8.11.1 서버의 build.g
 ### GitHub Actions로 alpha 배포
 
 [`Discord 봇 검증 및 alpha 배포`](../.github/workflows/deploy-discord-bot.yml)는 `feat/14-discord-tasks`에 푸시할 때마다 전체 테스트와 Linux x86_64 이미지 빌드를 실행한다
-검증에는 AWS 권한과 Discord 토큰이 필요 없다
+검증은 외부 접속이 차단된 Docker 네트워크에서 임시 봇의 교체와 시작 실패 시 복구까지 확인한다
+AWS 권한과 Discord 토큰은 필요 없다
 워크플로가 기본 브랜치에 들어가면 Actions의 `Run workflow`에서 `main` 또는 `feat/14-discord-tasks`를 선택해 수동으로 실행할 수 있다
 `main` 푸시와 외부 PR에서는 봇 배포가 자동으로 실행되지 않는다
 
 배포를 사용하려면 다음 순서로 설정한다
 
 1. 서울 리전에 태그를 덮어쓸 수 없는 ECR 저장소 `safori-qa-discord-bot`과 [SSM 명령 문서](deploy/alpha.ssm.yml) `SaforiQaDeployBotAlpha`를 만든다
-2. 봇을 실행할 alpha 인스턴스에 Docker, AWS CLI, `ENV_VAR`를 지원하는 SSM Agent와 해당 ECR 저장소의 이미지 읽기 권한을 준비한다
-3. 호스트의 `/opt/safori-qa-discord-bot/config/bot.env`를 UID 1000이 읽을 수 있게 설정하고 `/opt/safori-qa-discord-bot/state`에 UID 1000 전용 영속 디스크를 연결한다
-   기존 봇이 있으면 실행 위치를 먼저 확인하고 중지한 뒤 설정, `tasks.sqlite`와 `codex` 디렉터리를 포함한 상태 전체를 옮긴다
-   컨테이너는 `/config`를 읽기 전용으로 연결하고 `TASK_DB=/state/tasks.sqlite`를 사용한다
+2. alpha 인스턴스에 Docker, Python 3, AWS CLI, `flock`, SSM Agent `3.3.2746.0` 이상과 해당 ECR 저장소의 이미지 읽기 권한을 준비한다
+3. 실행 중인 `safori-ai`의 사용자 `1000:1000`, 읽기 전용 루트 파일시스템, `unless-stopped` 재시작 정책과 단일 `safori-*` 네트워크를 확인한다
+   호스트에 포트를 공개하지 않고 `/config`와 `/etc/ssl/certs/ca-certificates.crt`는 읽기 전용, `/state`는 읽기와 쓰기가 가능한 바인드 마운트로 사용한다
+   설정은 `/config/bot.env`, SQLite와 Codex 로그인 상태는 `/state`에 유지한다
 4. GitHub 환경 `bot-alpha`에 배포 승인자를 지정하고 배포 브랜치를 `feat/14-discord-tasks`와 `main`으로 제한한다
    환경 시크릿 `BOT_AWS_ROLE_TO_ASSUME`에 봇 전용 역할 ARN을, `BOT_ALPHA_INSTANCE_ID`에 해당 인스턴스 ID를 등록한다
 5. 역할의 OIDC 신뢰 조건은 대상 `sts.amazonaws.com`과 이 저장소의 `bot-alpha` 환경으로 제한한다
@@ -189,9 +190,11 @@ Java 17 검증 이미지는 신뢰할 수 있는 Gradle 8.11.1 서버의 build.g
    변수를 지우거나 `false`로 설정하면 검증만 실행한다
 
 승인 시 브랜치의 최신 커밋인지 확인하고 검증한 이미지를 ECR에 올린다
-SSM 문서는 이미지 다이제스트만 받아 기존 봇을 중지한 뒤 새 봇을 실행한다
-90초 안에 Discord 연결과 채널 확인이 끝나지 않으면 새 컨테이너를 제거하고 기존 컨테이너를 다시 시작한다
-처음 배포할 때는 복구할 컨테이너가 없으므로 SSM 실행 결과를 확인한다
+SSM 문서에 이미지 다이제스트와 `CurrentContainer=safori-ai`를 전달한다
+대상이 없거나 새 컨테이너의 마운트와 로그인 경로가 일치하지 않으면 교체를 중단한다
+기존 봇을 중지해 `safori-ai-before-<Unix 시각>`으로 보관한 뒤 새 봇을 `safori-ai`로 실행한다
+새 봇이 종료되거나 90초 안에 Discord 연결과 채널 확인이 끝나지 않으면 새 컨테이너를 제거하고 기존 이름과 실행 상태를 복구한다
+보관된 컨테이너는 같은 상태 디렉터리를 공유하며 배포 중 자동으로 삭제하지 않는다
 
 ## Cloudflare 상태 조회
 

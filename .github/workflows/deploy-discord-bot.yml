@@ -43,6 +43,8 @@ jobs:
             import "node:sqlite";
             if (process.getuid() !== 1000) process.exit(1);
           '
+      - name: 임시 컨테이너로 봇 교체와 연결 실패 복구 검증
+        run: bash bot/deploy/test-alpha.sh "$BOT_IMAGE:$GITHUB_SHA"
       - name: 배포용 이미지 저장
         if: vars.BOT_ALPHA_DEPLOY_ENABLED == 'true'
         run: docker save "$BOT_IMAGE:$GITHUB_SHA" -o "$RUNNER_TEMP/bot.tar"
@@ -112,7 +114,7 @@ jobs:
           set -euo pipefail
           [[ "$INSTANCE_ID" =~ ^i-[0-9a-f]{17}$ ]] || exit 1
           command_id=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
-            --document-name SaforiQaDeployBotAlpha --parameters "ImageDigest=$DIGEST" \
+            --document-name SaforiQaDeployBotAlpha --parameters "ImageDigest=$DIGEST,CurrentContainer=safori-ai" \
             --timeout-seconds 60 --query Command.CommandId --output text)
           for attempt in {1..84}; do
             status=$(aws ssm list-command-invocations --command-id "$command_id" --instance-id "$INSTANCE_ID" \
