@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { allowed } from './github.js';
-import { parseJson } from './models.js';
+import { runWorkflow } from './workflow.js';
 import { scrub } from './policy.js';
 
 const testFile = (path) => /(^|\/)(test|tests|__tests__)\/|\.test\.|Test\.java$/.test(path);
@@ -32,27 +32,72 @@ export function editFiles(edits, sources, snapshot, prefixes) {
 }
 
 export function createWorker({ models, git, verify, publishEnabled }) {
-  return async ({ task, decision, request, signal, checkpoint, record, onSteer }) => {
+  return async ({
+    task,
+    decision,
+    canWrite,
+    request,
+    additions,
+    signal,
+    checkpoint,
+    record,
+    onSteer,
+    readers,
+    requested,
+    phase = () => {},
+  }) => {
     const { provider, action } = decision;
     const exec = (prompt, data, steer) => models.execute(provider, prompt, data, signal, steer);
-    const data = { request, history: task.history, incident: task.incident?.evidence, repo: git?.repo };
-    if (action === 'answer' && !decision.pr && !task.pr && !task.reviewNumber) {
-      return exec('자료 범위에서 요청에 답하고 실제로 확인하지 못한 사항은 밝혀라.', data, onSteer);
-    }
-    if (!git) return '저장소가 연결되지 않아 코드 조회와 변경을 보류했습니다.';
+    const data = {
+      request,
+      additions,
+      history: task.history,
+      incident: task.incident?.evidence,
+      repo: git?.repo,
+    };
     const number = decision.pr || task.pr?.number || task.reviewNumber;
-    if (action === 'review' || action === 'answer') {
-      if (!number) return '검토할 PR 번호를 알려 주세요.';
-      const pr = await git.review(number, signal);
-      task.reviewNumber = number;
-      const answer = await exec(
-        '제공된 변경점만 검토하고 문제 위치와 테스트 근거를 설명하라.',
-        {
-          ...data,
-          pr,
-        },
-        onSteer,
-      );
+    const review = action === 'review' || (action === 'answer' && number);
+    if (!git && (action !== 'answer' || review))
+      return 'GitHub 저장소가 연결되지 않았습니다\nTASK_ORG 또는 TASK_REPOSITORY 설정을 확인해 주세요';
+    if (action === 'access') {
+      const snapshot = await git.snapshot(task, signal);
+      return [
+        git.repo + ' · ' + (task.pr?.branch || git.base) + ' · ' + snapshot.sha.slice(0, 8),
+        'GitHub 파일 목록 조회 성공 · 허용된 파일 ' + snapshot.entries.length + '개',
+        canWrite ? '이 스레드에서 변경 요청 가능' : '이 스레드에서 조회와 수정안 요청 가능',
+        verify ? '격리 검증 설정 있음' : '격리 검증 미설정 · 코드 조사와 수정안 제시 가능',
+        publishEnabled ? '저장소 Draft PR 발행 설정 켜짐' : '저장소 Draft PR 발행 설정 꺼짐',
+      ].join('\n');
+    }
+    if (action === 'change' && task.pending) {
+      task.pr = await git.reconcile(task.pending, signal);
+      delete task.pending;
+      checkpoint();
+      return '기존 발행 결과를 확인했습니다 ' + task.pr.url;
+    }
+    if (task.pr && decision.pr && decision.pr !== task.pr.number) throw new Error('different PR');
+    if (review || (action === 'change' && number && !task.pr)) {
+      if (!number) return '검토할 PR 번호를 알려 주세요';
+      phase('feature.review', 'PR 변경점 확인');
+      data.pr = await git.review(number, signal);
+      if (review) task.reviewNumber = number;
+    }
+    const output = await runWorkflow({
+      exec,
+      data,
+      readers,
+      requested,
+      task,
+      git,
+      signal,
+      action: review ? 'review' : action,
+      onSteer,
+      phase,
+      suggestOnly: decision.suggestOnly || (action === 'change' && !verify),
+    });
+    if (output.question) return output;
+    if (review) {
+      const pr = data.pr;
       return (
         git.repo +
         ' #' +
@@ -61,55 +106,18 @@ export function createWorker({ models, git, verify, publishEnabled }) {
         pr.sha.slice(0, 8) +
         (pr.partial ? ' (일부 파일만 검토)' : '') +
         '\n' +
-        answer
+        output.answer
       );
     }
-    if (action === 'inspect') {
-      const snapshot = await git.snapshot(task, signal);
-      const paths = snapshot.entries.slice(0, 800).map((e) => e.path);
-      const selected = parseJson(
-        await exec('읽을 파일을 목록에서 1~6개 선택해 {"paths":["..."]} JSON으로만 응답하라.', {
-          ...data,
-          paths,
-        }),
-      );
-      const sources = await git.files(snapshot, selected.paths, signal);
-      const result = await exec(
-        '선택한 코드만 근거로 답하라. 파일 경로와 확인 범위를 적어라.',
-        {
-          ...data,
-          sources,
-        },
-        onSteer,
-      );
-      return git.repo + ' · ' + snapshot.sha.slice(0, 8) + '\n' + result;
-    }
-    if (action !== 'change' || !verify) return '검증 환경이 연결되지 않아 변경을 보류했습니다.';
-    if (task.pending) {
-      task.pr = await git.reconcile(task.pending, signal);
-      delete task.pending;
-      checkpoint();
-      return '기존 발행 결과를 확인했습니다. ' + task.pr.url;
-    }
-    if (task.pr && decision.pr && decision.pr !== task.pr.number) throw new Error('different PR');
-    const snapshot = await git.snapshot(task, signal);
-    if (number && !task.pr) data.review = await git.review(number, signal);
-    const selected = parseJson(
-      await exec('작업에 필요한 파일을 목록에서 최대 6개 선택해 {"paths":["..."]} JSON으로만 응답하라.', {
-        ...data,
-        paths: snapshot.entries.slice(0, 800).map((e) => e.path),
-      }),
-    );
-    const sources = await git.files(snapshot, selected.paths, signal);
-    const output = parseJson(
-      await exec(
-        '요청 범위만 변경하라. {"edits":[{"path":"경로","before":"파일에서 유일한 원문","after":"교체문"}]} JSON만 출력한다. 새 파일은 before가 빈 문자열이다. 기존 테스트를 약화하지 마라. 장애 수정은 반드시 새로운 회귀 테스트 파일도 추가한다.',
-        { ...data, sources, prefixes: git.prefixes },
-      ),
-    );
+    if (decision.suggestOnly) return '변경 권한이 없어 코드 조사와 수정안만 제공합니다\n' + output.answer;
+    if (action !== 'change') return output.answer;
+    if (!verify) return '격리 검증 환경이 없어 코드 조사와 수정안만 제공합니다\n' + output.answer;
+    const { snapshot, sources } = output;
+    phase('feature.patch', '변경 범위와 원문 확인');
     const changes = editFiles(output.edits, sources, snapshot, git.prefixes);
     const check = (sha, files) => verify({ sha, sources, changes: files, signal });
     if (task.incident) {
+      phase('verify.regression', '배포본과 기준 브랜치에서 장애 재현');
       const deployed = task.incident.evidence.sha;
       const regression = Object.fromEntries(Object.entries(changes).filter(([path]) => testFile(path)));
       if (
@@ -123,7 +131,9 @@ export function createWorker({ models, git, verify, publishEnabled }) {
         if (!(await check(sha, {})) || (await check(sha, regression))) throw new Error('not reproduced');
       }
     }
+    phase('verify.tests', '변경 후 격리 테스트 실행');
     if (!(await check(snapshot.sha, changes))) throw new Error('tests failed');
+    signal.throwIfAborted();
     const paths = Object.keys(changes);
     const artifactId = createHash('sha256')
       .update(JSON.stringify([task.thread, task.version, snapshot.sha, changes]))
@@ -137,25 +147,37 @@ export function createWorker({ models, git, verify, publishEnabled }) {
       regression: !!task.incident,
     };
     record(evidence);
+    checkpoint();
     if (!publishEnabled || !task.publish) {
       return (
         '격리 검증 통과 · ' +
         paths.join(', ') +
         '\n' +
         (!publishEnabled
-          ? '관찰 모드로 PR을 발행하지 않았습니다.'
-          : 'PR 발행 요청이 없어 변경안을 검증만 했습니다.') +
+          ? '관찰 모드로 PR을 발행하지 않았습니다'
+          : '변경안을 검증하고 PR 발행은 생략했습니다') +
         '\n' +
         JSON.stringify(output.edits).slice(0, 900)
       );
     }
     signal.throwIfAborted();
+    phase('feature.publish', '검증한 변경을 Draft PR로 발행');
     checkpoint();
     if (task.incident?.recovered) throw new Error('recovered');
-    task.pr = await git.publish(task, snapshot, changes, artifactId, signal, (pending) => {
-      task.pending = pending;
-      checkpoint();
-    });
+    task.pr = await git.publish(
+      task,
+      snapshot,
+      changes,
+      artifactId,
+      signal,
+      (pending) => {
+        signal.throwIfAborted();
+        if (pending) task.pending = pending;
+        checkpoint();
+        if (task.incident?.recovered) throw new Error('recovered');
+      },
+      output.summary,
+    );
     delete task.pending;
     checkpoint();
     return '격리 검증 통과 · Draft PR ' + task.pr.url + '\n' + paths.join(', ');

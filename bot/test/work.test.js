@@ -42,7 +42,11 @@ function fixture({ passes, recovered = false, enabled = true, incident = false }
   const worker = createWorker({
     models: {
       execute: async (_, prompt) =>
-        JSON.stringify(prompt.includes('paths') ? { paths: [path] } : { edits: [regression, change] }),
+        JSON.stringify(
+          prompt.includes('paths')
+            ? { tool: 'feature.read', paths: [path] }
+            : { edits: [regression, change] },
+        ),
     },
     git: {
       repo: 'qa/sample',
@@ -109,7 +113,7 @@ test('검증 실패, 재현 불가, 발행 직전 복구, 관찰 모드에서는
 
 test('GitHub Draft PR을 한 번만 만들고 후속 수정은 fast-forward만 허용한다', async () => {
   const repo = 'qa/sample',
-    branch = 'fix/task-123';
+    branch = 'feat/task-123';
   let head,
     pr,
     calls = [];
@@ -139,6 +143,7 @@ test('GitHub Draft PR을 한 번만 만들고 후속 수정은 fast-forward만 �
         assert.ok(data.draft);
         pr = {
           number: 12,
+          user: { type: 'Bot', login: 'safori-bot[bot]' },
           draft: true,
           state: 'open',
           base: { ref: 'main' },
@@ -149,15 +154,33 @@ test('GitHub Draft PR을 한 번만 만들고 후속 수정은 fast-forward만 �
       if (url === '/pulls/12') return { ...pr, head: { ...pr.head, sha: head } };
       throw new Error('unexpected request ' + url);
     },
+    async () => ({ slug: 'safori-bot', owner: { login: 'qa' } }),
   );
   const task = { thread: '123' },
     signal = new AbortController().signal;
-  const publish = () =>
-    git.publish(task, { ...snapshot, sha: task.pr?.sha ?? 'source' }, sources, 'verified', signal, () => {});
-  task.pr = await publish();
-  task.pr = await publish();
+  const publish = (summary) =>
+    git.publish(
+      task,
+      { ...snapshot, sha: task.pr?.sha ?? 'source' },
+      sources,
+      'verified',
+      signal,
+      () => {},
+      summary,
+    );
+  task.pr = await publish('통계가 비어 있으면 기본값 반환');
+  task.pr = await publish('안전하지 않은 제목\n@user');
   assert.equal(head, 'second');
   assert.equal(calls.filter((x) => x.url === '/pulls').length, 1);
+  assert.equal(calls.find((x) => x.url === '/pulls').data.title, '[QA] 통계가 비어 있으면 기본값 반환');
+  assert.deepEqual(
+    calls.filter((x) => x.url === '/git/commits').map((x) => x.data.message),
+    ['feat: 통계가 비어 있으면 기본값 반환', 'feat: stats.js 변경'],
+  );
+  pr.user = { type: 'User', login: 'developer' };
+  await assert.rejects(publish(), /changed head/);
+  assert.equal(calls.filter((x) => x.url === '/git/commits').length, 2);
+  pr.user = { type: 'Bot', login: 'safori-bot[bot]' };
   head = 'human';
   await assert.rejects(publish(), /changed head/);
   assert.equal(head, 'human');
@@ -175,7 +198,9 @@ test('종단 흐름: 자연어 요청 → 모델 전환 → 검증 → 같은 Dr
     execute: async (provider, prompt) => {
       executed.push(provider);
       if (prompt.includes('변경점만')) return '실패 조건 확인';
-      return JSON.stringify(prompt.includes('paths') ? { paths: [path] } : { edits: [change] });
+      return JSON.stringify(
+        prompt.includes('paths') ? { tool: 'feature.read', paths: [path] } : { edits: [change] },
+      );
     },
   };
   const work = createWorker({

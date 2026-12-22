@@ -143,3 +143,17 @@ test('Grafana Asserts는 설정한 서비스와 명시한 환경·경로가 맞�
     assert.equal(grafanaAlert({ ...row, labels: { ...row.labels, ...change } }, env), undefined);
   }
 });
+
+test('등록한 프로필과 설치 목록이 모두 허용하는 저장소만 조회하고 변경한다', async () => {
+  const config = { ...env, TASK_PROFILE_ONLY: 'true' };
+  const r = registry(config, {}, async () => rows);
+  assert.deepEqual(
+    (await r.list()).map((item) => item.full),
+    ['org/Server'],
+  );
+  assert.equal(await r.select('백엔드 상태 확인', null, {}), 'org/Server');
+  assert.deepEqual(await r.choices({}), ['Server']);
+  await assert.rejects(r.select('org/qa', null, {}), /unknown repo/);
+  await assert.rejects(r.target('org/Front'), /unknown repo/);
+  assert.throws(() => registry({ ...config, TASK_REPOSITORIES: '{}' }, {}), /profiles required/);
+});

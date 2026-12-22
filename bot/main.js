@@ -37,7 +37,7 @@ const codex = env.OPENAI_MODE === 'codex' && codexSettings(env);
 const repositories = env.TASK_ORG ? registry(env, models) : null;
 const git = repositories ? null : await github(env);
 const verify = dockerVerifier(env);
-const publishEnabled = env.PUBLISH_DRAFT === 'true';
+const publishEnabled = env.PUBLISH_DRAFT === 'true' && !!env.GITHUB_APP_ID;
 if (publishEnabled && !repositories && (!git || !verify)) throw new Error('missing GitHub or verifier');
 const work = repositories?.work ?? createWorker({ models, git, verify, publishEnabled });
 let root;
@@ -88,6 +88,7 @@ const tasks = createTasks({
   readSentry: sentryReader(env, store),
   openaiLabel: codex ? `Codex · ${codex.model} · ${codex.effort}` : 'OpenAI',
   autoFix: env.AUTO_FIX === 'true',
+  autoPublish: publishEnabled,
 });
 client.once(Events.ClientReady, async () => {
   root = await client.channels.fetch(config.channel);

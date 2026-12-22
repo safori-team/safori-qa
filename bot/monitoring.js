@@ -72,10 +72,39 @@ function sentryEvents(env) {
   };
 }
 
+const services = {
+  grafana: /\bgrafana\b|그라파나/iu,
+  sentry: /\bsentry\b|[센샌]트리/iu,
+};
+
+// 제외한 서비스는 즉시 조회와 모델의 후속 조회에서 똑같이 제외한다
+export function monitoringScope(text) {
+  const requested = [],
+    excluded = [];
+  for (const [name, pattern] of Object.entries(services)) {
+    const match = pattern.exec(text);
+    if (!match) continue;
+    const rest = text.slice(match.index + match[0].length);
+    if (
+      /^(?:[는은를을도]|에서)?\s*(?:없이|제외|빼고|말고|(?:조회|접근|확인|사용|호출|연결|분석)?\s*(?:금지|하지\s*(?:마|말)|하지\s*않))/u.test(
+        rest,
+      )
+    )
+      excluded.push(name);
+    else requested.push(name);
+  }
+  if (
+    /외부\s*(?:조회|접근|호출)\s*(?:없|금지|하지\s*(?:마|말))|(?:조회|접근|확인|사용|호출|연결)하지\s*(?:마|말)/u.test(
+      text,
+    ) &&
+    !excluded.length
+  )
+    return { requested: [], excluded: Object.keys(services) };
+  return { requested, excluded };
+}
+
 export function monitoringTargets(text) {
-  const targets = [];
-  if (/\bgrafana\b|그라파나/iu.test(text)) targets.push('grafana');
-  if (/\bsentry\b|[센샌]트리/iu.test(text)) targets.push('sentry');
+  const { requested: targets } = monitoringScope(text);
   if (!targets.length) return [];
   if (
     /변경|삭제|수정|추가|등록|생성|배포(?!\s*(?:이?후|이?전|이래))|재시작|설정해|구현|코드|파일|방법|사용법|하지\s*마|하지\s*말|지\s*말고|금지|\b(?:pr|add|update|delete|create|remove)\b/iu.test(

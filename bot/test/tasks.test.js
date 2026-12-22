@@ -98,7 +98,7 @@ test('코드 변경은 요청자와 현재 메시지의 권한을 모두 검사'
   assert.equal(command('멈추지 마'), null);
 });
 
-test('자동 장애 수정은 명시적으로 허용한 경우에만 검증하고 PR은 발행하지 않는다', async (t) => {
+test('자동 발행이 꺼져 있으면 허용한 자동 장애 수정도 검증까지만 진행한다', async (t) => {
   const store = openStore(':memory:');
   t.after(() => store.close());
   const runs = [];

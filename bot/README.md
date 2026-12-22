@@ -14,8 +14,12 @@ QA 콘솔의 Lambda 배포 워크플로와 별도로 봇을 배포한다
 | 봇 멘션 뒤에 입력할 내용 | 동작 |
 | --- | --- |
 | `Grafana 분석해 줘` | 등록된 환경과 경로의 활성 알림을 심각도별로 요약 |
-| `Sentry 오류 확인해 줘` | 최근 5분의 HTTP 5xx와 네트워크 오류를 경로별로 요약 |
+| `Sentry 오류 확인해 줘` | 읽기 토큰이 있으면 최근 5분의 오류를 요약하고 웹훅만 연결한 경우 최근 24시간 수신 건수를 표시 |
 | `Grafana랑 Sentry 접근 가능해?` | 두 API를 함께 조회하고 서비스별로 결과와 설정 누락 또는 오류를 표시 |
+| `SAFORI-Server 기존 코드 접근 가능해?` | 등록 사용자가 선택한 저장소의 기준 커밋과 조회 가능한 파일 수, 검증과 발행 설정을 확인 |
+| `SAFORI-Server에서 Sentry랑 Grafana 오류를 대조하고 통계 처리 코드를 분석해 줘` | 두 조회 결과를 대조하고 관련 소스에서 근거와 미확인 사항을 구분 |
+| `SAFORI-Server에서 빈 입력 오류를 고쳐 줘` | 권한과 검증 조건에 따라 수정안을 제시하거나 검증 후 Draft PR을 생성 |
+| `PR 없이 빈 입력 테스트를 추가해 줘` | 발행을 생략하고 허용된 범위에서 변경과 검증만 진행 |
 | `로그인 실패 시나리오를 정리해 줘` | 기본 실행기에 질문 전달 |
 | `Claude로 실패 조건을 검토해 줘` | 지정한 실행기에 질문 전달 |
 | `핵심만 세 줄로 정리해 줘` | 같은 작성자의 진행 중인 Codex 답변에 추가 지시 전달 |
@@ -36,6 +40,7 @@ QA 콘솔의 Lambda 배포 워크플로와 별도로 봇을 배포한다
 - `대기:` 또는 `[대기]`로 시작하는 요청은 순서대로 처리한다
   일반 멤버가 답변을 기다리는 중에 다음 질문을 대기시키면 본인이 요청한 직전 답변만 이어받는다
   저장소 조회와 변경, 자동 장애 작업은 같은 작업을 덮어쓰지 않도록 앞선 작업이 끝난 뒤 실행한다
+- 발행을 시작하기 전 같은 작성자나 운영자가 `PR 올리지 마`를 바로 보내면 진행 중인 요청은 검증까지만 수행한다
 - 작업 소유자나 운영자가 중단하면 진행 중인 실행과 대기 요청을 함께 취소한다
   이미 전송한 외부 요청은 되돌리지 않는다
   중단한 작업은 `재개해 줘`를 보낸 뒤 할 일을 적는다
@@ -94,12 +99,66 @@ Claude 계정의 [Usage credits](https://support.claude.com/en/articles/12429409
 모든 참여자에게 열람 권한이 있는 전용 채널을 사용하고 개인정보, 원본 로그와 인증값을 입력하지 않는다
 DB와 백업의 접근을 제한하며 완료된 작업과 중복 방지 기록, 처리 기록은 30일 후 정리한다
 
+## 복합 요청 처리
+
+한 스레드에서 하나의 저장소를 대상으로 여러 자료를 함께 확인할 수 있다
+서버가 요청자의 권한과 대상 저장소를 먼저 확인하고 명시적으로 요청한 모니터링 요약을 가져온다
+이후 모델은 결과를 보면서 필요한 조회와 순서를 선택한다
+모델이 선택할 수 있는 작업은 다음과 같다
+
+| 조회 | 범위 |
+| --- | --- |
+| `sentry` | 등록된 오류 이벤트 통계 또는 웹훅 수신 건수 |
+| `grafana` | 등록한 환경과 경로의 활성 알림 요약 |
+| `cloudflare` | 운영자가 명시적으로 요청한 등록 호스트와 터널의 상태 |
+| `feature.find` | 선택한 커밋의 허용 경로에서 경로명 일부로 검색하고 다음 구간 조회 |
+| `feature.read` | 허용 목록에 있는 텍스트 파일의 내용 조회 |
+
+서비스별 조회는 요청당 한 번이며 모델이 추가로 선택할 수 있는 조회는 최대 8회다
+코드는 한 작업에서 최대 6개 파일을 선택할 수 있고 전달하는 소스의 JSON 크기는 8만 자 이내다
+민감한 정보가 감지된 파일은 건너뛴다
+서버가 파일과 기준 커밋을 확인한 뒤 원문이 한 번만 등장하는 교체 또는 새 파일 추가만 적용한다
+모델이 임의 URL이나 명령을 실행하거나 검증과 발행을 직접 호출할 수 없다
+
+`진행 상황`을 보내면 현재 조회나 검증 단계를 확인할 수 있다
+추가 정보가 필요하면 봇이 같은 스레드에서 질문한다
+저장소나 PR 번호를 답하면 조회는 이어가지만 변경을 계속하려면 수정 지시를 함께 적어야 한다
+
 ## GitHub 검토 및 변경
 
-- 설치한 GitHub App 한 개에 대상 저장소 하나만 허용한다. `TASK_REPOSITORY=owner/repo`, `TASK_BASE`, 변경 가능한 디렉터리 목록 `TASK_PATHS`(끝에 / 포함), 앱 ID, 설치 ID, PEM 경로를 설정한다. 읽기에는 Contents와 Pull requests 읽기 권한이 필요하다. `REPORT_CHECKS=true`는 Checks 읽기도 필요하며 완료된 검사 결과를 매분 확인한다.
-- “23번 PR에서 빠진 테스트를 찾아줘”처럼 질문한다. 대상은 설정한 저장소로 고정한다. 변경 파일 최대 100개에서 허용 경로의 diff를 추린다. 저장소 전체에 대한 질의나 임의 명령 실행을 지원하지 않는다.
-- 변경을 허용할 작성자를 `DISCORD_WRITERS`에 추가한다. 작업 소유자 또는 운영자여야 한다. “빈 입력 테스트를 추가해 줘”는 패치를 검증하고, “빈 입력 테스트를 추가하고 Draft PR까지 만들어 줘”는 발행도 요청한다. 기존 봇 PR의 후속 변경은 같은 브랜치에 반영한다.
-- 변경 시 모델이 허용된 파일 목록 중 최대 6개를 고른다. 편집은 정확한 원문 교체와 파일 추가만 받는다. 인증·권한·비밀·배포 관련 파일 이름은 추가 차단한다. 경로 규칙이 동작의 안전성을 증명하지는 않는다. 신뢰된 코드와 검증용 저장소부터 적용한다.
+- 단일 저장소는 `TASK_REPOSITORY=owner/repo`, `TASK_BASE`, `TASK_PATHS`로 지정한다
+  허용 경로는 `/`로 끝나는 디렉터리를 쉼표로 구분한다
+  여러 저장소는 [조직 설정](#조직-내-여러-저장소-연결)을 사용한다
+- `23번 PR에서 빠진 테스트를 찾아줘` 또는 `MR #23 검토해 줘`로 검토를 요청한다
+  변경 파일 최대 100개에서 허용 경로의 diff를 추린다
+  인증, 권한, 비밀, 배포 관련 파일명과 허용 범위 밖의 경로는 차단한다
+- 코드 변경은 `DISCORD_USERS`와 `DISCORD_WRITERS`에 모두 등록된 작업 소유자나 운영자가 명시적으로 요청해야 한다
+  변경 권한이나 검증기가 없으면 허용된 코드에서 수정 방향과 테스트 방법만 제시한다
+  자동 수신한 장애의 처리 조건은 [장애 수신과 외부 점검](#장애-수신과-외부-점검)을 따른다
+- 격리 검증이 통과하고 발행이 켜져 있으면 별도로 PR을 요청하지 않아도 Draft PR을 생성한다
+  `PR 없이`를 붙이면 기존 봇 PR의 후속 변경도 발행하지 않는다
+  병합과 배포는 개발자가 결정한다
+
+### GitHub App 연결
+
+조직 소유의 비공개 GitHub App `safori-bot`을 만들고 **Only select repositories**에서 대상 저장소를 선택한다
+이 연결은 GitHub 웹훅과 사용자 OAuth 승인이 필요 없다
+[GitHub App 등록](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) 후 앱 편집 화면의 [Credentials → Key pairs → New key](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps#generating-private-keys)에서 키를 만든다
+다운로드한 PEM 파일은 저장소 밖에 두고 봇 계정에서만 읽을 수 있게 한다
+`GITHUB_APP_ID`, `GITHUB_INSTALLATION_ID`, `GITHUB_PRIVATE_KEY_FILE`에 앱 ID와 설치 ID, 컨테이너 안의 키 파일 경로를 설정한다
+개인 키와 토큰은 Discord나 Git에 올리지 않는다
+
+| 용도 | 필요한 저장소 권한 |
+| --- | --- |
+| 조직 설치 목록 | Metadata 읽기 |
+| 파일 목록과 소스 | Contents 읽기 |
+| PR 검토 | Pull requests 읽기 |
+| Draft PR 생성과 갱신 | Contents 및 Pull requests 읽기와 쓰기 |
+| `REPORT_CHECKS=true`로 1분마다 검사 결과 확인 | Checks 읽기 |
+
+조회 시 해당 저장소와 작업에 맞게 [설치 토큰 권한](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)을 제한한다
+발행 직전 GitHub에서 앱 이름과 소유 조직을 확인한다
+`safori-bot[bot]`이 만든 열린 Draft PR만 갱신하며 개인 계정으로 대체하지 않는다
 
 ### Docker 검증
 
@@ -113,7 +172,11 @@ docker image inspect --format '{{.Id}}' safori-qa-verify:local
 
 출력된 `sha256:...` 이미지 ID 또는 레지스트리의 고정 digest를 `TASK_TEST_IMAGE`에 지정한다. 다른 저장소에는 그 저장소 전용 신뢰 이미지가 필요하다. 이미지는 네트워크 없이 UID 65534에서 읽기 전용 `/src`를 검사하고 쓰기는 `/tmp`만 사용해야 한다. 0은 성공, 1은 테스트 실패, 기타 종료는 검증 환경 오류다. 변경안이 이미지·검사 명령·마운트를 선택할 수 없다. Docker 접근 권한이 있는 봇 호스트를 운영 서버와 분리한다. 이 검증기는 Docker 소켓이 없는 Fargate에서 그대로 실행할 수 없다.
 
-기본값 `PUBLISH_DRAFT=false`는 발행하지 않는다. 테스트 저장소에서 결과를 확인한 뒤 GitHub App의 Contents와 Pull requests에 쓰기를 허용하고 발행을 켠다. 보호 브랜치 우회 권한을 주지 않는다. 봇의 `fix/task-<스레드 ID>`에만 쓰고, 사람이 커밋하거나 기준 브랜치가 바뀌면 보류한다. 발행 응답이 유실된 경우 다음 변경 요청에서 기존 PR을 먼저 조회한다. 브랜치만 남은 경우 운영자가 확인한다. 머지·배포·롤백은 자동화하지 않는다.
+기본값 `PUBLISH_DRAFT=false`에서는 검증만 한다
+발행 시 `feat/task-<스레드 ID>` 브랜치를 사용하고 보호 브랜치를 우회하거나 강제로 덮어쓰지 않는다
+사람이 커밋하거나 기준 브랜치가 바뀌면 발행을 중단한다
+발행 응답이 유실된 경우 다음 변경 요청에서 기존 PR을 먼저 확인한다
+브랜치만 남은 경우 운영자가 확인한다
 
 ## 장애 수신과 외부 점검
 
@@ -126,7 +189,9 @@ docker image inspect --format '{{.Id}}' safori-qa-verify:local
 - `LOKI_URL`은 query_range 전체 주소, `LOKI_SELECTOR`는 고정 스트림 선택자, `LOKI_AUTH`는 읽기 전용 Authorization 값이다. 이벤트의 `labels.trace_id` 또는 `contexts.api.trace_id`로 10분 내 로그를 조회한다. 스트림 라벨 `deployment_environment`와 `service_version`(40자리 Git SHA), JSON 로그의 `trace_id`, `route`(매핑 후 이름), `status`, `stacktrace`가 필요하다. 일치한 Java 프레임과 SHA만 모델로 보낸다. 실제 앱과 서버에서 이 필드를 수집하도록 설정해야 한다.
 - `AUTO_FIX=false`가 기본이며 자동 수정은 근거가 있을 때만 수행한다
   새 회귀 테스트로 배포본과 기준 커밋에서 실패를 재현하고 수정 후 전체 테스트를 검증한다
-  자동 장애 요청은 검증까지만 수행하며 Draft PR 발행은 `PUBLISH_DRAFT=true`인 저장소에서 변경 권한이 있는 담당자가 요청한다
+  `AUTO_FIX=true`일 때 배포 SHA와 예외 위치가 모두 확인된 장애만 자동으로 수정을 시도한다
+  복구 신호가 오거나 근거가 바뀌면 발행을 중단한다
+  검증에 성공하고 전역 및 저장소 발행 설정이 켜져 있으면 봇이 Draft PR을 만든다
 - 별도 호스트에서 `node --env-file=.probe.env probe.js`를 실행한다. 이 프로세스에는 `PROBE_URL`, `PROBE_RECEIVER`(수신기의 /grafana HTTPS URL), `GRAFANA_SECRET`, `ALERT_ENV`, 예비 알림용 `PAGE_WEBHOOK`만 제공한다. 봇의 라우트 매핑에 `"health":"health"`를 포함한다. 30초마다 점검하고 3회 연속 실패면 봇과 독립적으로 예비 알림을 전송한다. 20회 연속 성공 후 복구 신호를 보낸다. 봇에도 `PAGE_WEBHOOK`을 설정하면 P1 미인수 5분 후 재호출한다. 단일 지점 점검이므로 운영 전 다중 지점 확인이 필요하다.
 
 ## 검증과 제한
@@ -135,7 +200,12 @@ docker image inspect --format '{{.Id}}' safori-qa-verify:local
 
 ## 조직 내 여러 저장소 연결
 
-`TASK_ORG`가 있으면 단일 저장소 설정 대신 GitHub App 설치 목록을 5분간 캐시한다. 조직에서 All repositories를 선택하면 새 저장소도 목록에 포함된다. 설치 범위 조회에는 메타데이터 권한만, 개별 작업에는 해당 저장소만 지정한 설치 토큰을 쓴다. App이 없을 때는 명시적으로 `PUBLIC_REPOS_ONLY=true`를 설정해야 공개 저장소를 익명으로 조회한다. API 사용량 한도가 낮고 쓰기는 지원하지 않는다.
+`TASK_ORG`가 있으면 해당 조직에서 앱이 접근할 수 있는 저장소 목록을 5분간 캐시한다
+`PUBLIC_REPOS_ONLY=true`면 공개 저장소만 조회한다
+앱을 연결하지 않고 공개 저장소를 읽을 때 이 설정이 필요하며 익명 API 요청 한도가 적용된다
+비공개 저장소는 앱 설치와 `PUBLIC_REPOS_ONLY=false`가 모두 필요하다
+`TASK_PROFILE_ONLY=true`면 앱이 접근할 수 있는 저장소 중 `TASK_REPOSITORIES`에 등록한 대상만 선택할 수 있다
+이때 프로필 이름은 GitHub에 표시된 소유 조직과 저장소 이름의 대소문자까지 일치해야 한다
 
 - “example-api PR 42 검토해 줘” 또는 GitHub 링크로 스레드 대상을 지정한다. 대상이 없으면 봇이 다시 묻는다. 저장소를 바꾸려면 새 스레드를 시작한다. 비공개 저장소는 봇을 초대한 비공개 스레드에서만 허용한다. 스레드 구성원 전원이 해당 코드와 분석 결과를 볼 권한이 있는지 확인한다.
 - 아래 설정에서는 장애를 `example/api`로만 전달한다. 별칭은 충돌하지 않는 명칭으로 정한다. 기본 브랜치는 GitHub의 기본값이고, `base`로 변경할 수 있다. 조회할 수 있는 파일은 허용된 경로와 형식으로 제한한다.
@@ -150,7 +220,7 @@ TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","pat
 
 ### 아웃바운드 모니터링
 
-지정한 채널과 스레드에서 봇을 멘션하면 모델이나 저장소를 거치지 않고 Grafana와 Sentry를 조회한다
+지정한 채널과 스레드에서 봇을 멘션하고 단순 상태나 알림 요약을 요청하면 Grafana와 Sentry를 바로 조회한다
 두 서비스를 함께 요청하면 각 API를 동시에 읽고 한쪽이 실패해도 다른 쪽 결과를 표시한다
 조회 범위는 `ALERT_ENVIRONMENTS`와 `ALERT_ROUTES`에 등록한 환경과 경로로 한정한다
 수동 조회로 장애를 생성하거나 복구 처리하지 않는다

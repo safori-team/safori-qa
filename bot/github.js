@@ -1,10 +1,49 @@
 import { readFileSync } from 'node:fs';
 import { scrub } from './policy.js';
 
+const appSlug = 'safori-bot';
+const isBotDraft = (pr) =>
+  pr.draft === true && pr.state === 'open' && pr.user?.type === 'Bot' && pr.user.login === appSlug + '[bot]';
+
+export function checkGitHubResponse(response) {
+  if (response.ok) return;
+  if (
+    response.status === 429 ||
+    (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0')
+  ) {
+    const error = new Error('github rate limit');
+    const reset = Number(response.headers.get('x-ratelimit-reset')) * 1000;
+    if (Number.isSafeInteger(reset) && reset > Date.now() && reset < Date.now() + 86400000)
+      error.retryAt = reset;
+    throw error;
+  }
+  throw new Error('github ' + response.status);
+}
+
+async function authenticatedApp(auth, signal) {
+  const { token } = await auth({ type: 'app' });
+  const response = await fetch('https://api.github.com/app', {
+    headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json' },
+    redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+  });
+  checkGitHubResponse(response);
+  return response.json();
+}
+
+// 조회마다 해당 API에 필요한 읽기 권한만 발급받는다
+export function githubPermissions(path, method) {
+  if (method !== 'GET') return { contents: 'write', pull_requests: 'write' };
+  if (path.startsWith('/pulls')) return { pull_requests: 'read' };
+  if (path.endsWith('/check-runs?per_page=100')) return { checks: 'read' };
+  return { contents: 'read' };
+}
+
 export function allowed(path, prefixes) {
   return (
     typeof path === 'string' &&
     path.length < 220 &&
+    scrub(path) === path &&
     prefixes.some((p) => p.endsWith('/') && path.startsWith(p)) &&
     path.split('/').every((part) => /^[\w-][\w.-]*$/.test(part)) &&
     !/(auth|permission|security|migration|infra|secret|token|password|credential|deploy|config|package(-lock)?\.json)/i.test(
@@ -14,7 +53,7 @@ export function allowed(path, prefixes) {
   );
 }
 
-export async function github(env, api) {
+export async function github(env, api, identify) {
   if (!env.TASK_REPOSITORY) return null;
   const repo = env.TASK_REPOSITORY;
   const base = env.TASK_BASE;
@@ -28,7 +67,7 @@ export async function github(env, api) {
         redirect: 'error',
         signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
       });
-      if (!res.ok) throw new Error('github ' + res.status);
+      checkGitHubResponse(res);
       return res.json();
     };
   }
@@ -39,16 +78,12 @@ export async function github(env, api) {
       installationId: Number(env.GITHUB_INSTALLATION_ID),
       privateKey: readFileSync(env.GITHUB_PRIVATE_KEY_FILE, 'utf8'),
     });
+    identify = (signal) => authenticatedApp(auth, signal);
     api = async (path, signal, method = 'GET', data) => {
-      const mode = method === 'GET' ? 'read' : 'write';
       const { token } = await auth({
         type: 'installation',
         repositoryNames: [repo.split('/')[1]],
-        permissions: {
-          contents: mode,
-          pull_requests: mode,
-          ...(mode === 'read' && env.REPORT_CHECKS === 'true' ? { checks: 'read' } : {}),
-        },
+        permissions: githubPermissions(path, method),
       });
       signal.throwIfAborted();
       const res = await fetch('https://api.github.com/repos/' + repo + path, {
@@ -62,7 +97,7 @@ export async function github(env, api) {
           'content-type': 'application/json',
         },
       });
-      if (!res.ok) throw new Error('github ' + res.status);
+      checkGitHubResponse(res);
       return res.json();
     };
   }
@@ -73,8 +108,7 @@ export async function github(env, api) {
     if (task.pr) {
       const pr = await pull(task.pr.number, signal);
       if (
-        pr.state !== 'open' ||
-        !pr.draft ||
+        !isBotDraft(pr) ||
         pr.head.sha !== task.pr.sha ||
         pr.base.ref !== base ||
         pr.head.ref !== task.pr.branch ||
@@ -127,18 +161,34 @@ export async function github(env, api) {
       diff: JSON.stringify(patches).slice(0, 50000),
     };
   }
-  async function publish(task, before, changes, artifactId, signal, checkpoint) {
+  async function publish(task, before, changes, artifactId, signal, checkpoint, summary) {
     if (!Object.keys(changes).length || !Object.keys(changes).every((path) => allowed(path, prefixes)))
       throw new Error('scope');
-    const branch = 'fix/task-' + task.thread;
+    if (!identify) throw new Error('publisher required');
+    const app = await identify(signal);
+    if (app?.slug !== appSlug || app.owner?.login?.toLowerCase() !== repo.split('/')[0].toLowerCase())
+      throw new Error('wrong publisher');
+    const branch = 'feat/task-' + task.thread;
     const previous = task.pr;
+    const paths = Object.keys(changes);
+    const file = paths[0].split('/').at(-1);
+    const safeSummary =
+      typeof summary === 'string' &&
+      /^[가-힣a-zA-Z0-9 ,()-]{5,72}$/u.test(summary) &&
+      /[가-힣]/u.test(summary) &&
+      !/[A-Za-z0-9]{24,}/u.test(summary) &&
+      scrub(summary) === summary;
+    const subject = safeSummary
+      ? summary.trim()
+      : file +
+        (paths.length > 1 ? ' 외 ' + (paths.length - 1) + '개 파일' : '') +
+        (task.incident ? ' 장애 수정과 회귀 테스트' : ' 변경');
     const post = (path, data) => api(path, signal, 'POST', data);
     if ((await ref(base, signal)) !== before.baseSha) throw new Error('changed base');
     if (previous) {
       const pr = await pull(previous.number, signal);
       if (
-        !pr.draft ||
-        pr.state !== 'open' ||
+        !isBotDraft(pr) ||
         pr.head.sha !== before.sha ||
         pr.head.ref !== branch ||
         pr.base.ref !== base ||
@@ -147,6 +197,8 @@ export async function github(env, api) {
         throw new Error('changed head');
     }
     const parent = await api('/git/commits/' + before.sha, signal);
+    signal.throwIfAborted();
+    checkpoint();
     const tree = await post('/git/trees', {
       base_tree: parent.tree.sha,
       tree: Object.entries(changes).map(([path, content]) => ({
@@ -157,7 +209,7 @@ export async function github(env, api) {
       })),
     });
     const commit = await post('/git/commits', {
-      message: 'fix: 검증된 작업 반영 (' + task.thread + ')',
+      message: (task.incident ? 'fix: ' : 'feat: ') + subject,
       tree: tree.sha,
       parents: [before.sha],
     });
@@ -167,33 +219,33 @@ export async function github(env, api) {
     checkpoint(pending);
     if (previous) {
       if ((await ref(branch, signal)) !== before.sha) throw new Error('changed head');
+      checkpoint(pending);
       await api('/git/refs/heads/' + branch, signal, 'PATCH', { sha: commit.sha, force: false });
       return { ...previous, ...pending };
     }
     await post('/git/refs', { ref: 'refs/heads/' + branch, sha: commit.sha });
     if ((await ref(branch, signal)) !== commit.sha) throw new Error('changed head');
+    if ((await ref(base, signal)) !== before.baseSha) throw new Error('changed base');
+    checkpoint(pending);
     const pr = await post('/pulls', {
       base,
       head: branch,
       draft: true,
-      title:
-        '[QA] ' +
-        (task.incident ? '장애 회귀 테스트와 수정' : '스레드 요청 반영') +
-        ' · ' +
-        artifactId.slice(0, 10),
+      title: '[QA] ' + subject,
       body: [
-        '자동 검증을 통과한 검토용 변경입니다.',
+        '## 변경 파일',
+        ...paths.map((path) => '- `' + path + '`'),
         '',
-        '- 기준 커밋 ' + before.baseSha,
-        '- 검증 기록 ' + artifactId,
+        '## 검증 결과',
+        '- 기준 커밋 `' + before.baseSha + '`',
+        '- 검증 기록 `' + artifactId + '`',
         '- 격리 환경에서 저장소 검사 통과',
         ...(task.incident ? ['- 배포본과 기준 브랜치에서 회귀 테스트 실패 후 수정본 통과'] : []),
-        '- 변경 경로',
-        ...Object.keys(changes).map((path) => '  - ' + path),
         '',
-        '사람이 변경 범위와 회귀 위험을 검토한 뒤 병합해 주세요.',
+        '변경 범위와 회귀 위험을 검토한 뒤 병합해 주세요',
       ].join('\n'),
     });
+    if (!isBotDraft(pr)) throw new Error('publication uncertain');
     return { ...pending, number: pr.number, url: pr.html_url };
   }
   async function reconcile(pending, signal) {
@@ -202,7 +254,12 @@ export async function github(env, api) {
       signal,
     );
     const match = prs.find(
-      (p) => p.draft && p.head.sha === pending.sha && p.base.ref === base && p.head.repo?.full_name === repo,
+      (p) =>
+        isBotDraft(p) &&
+        p.head.ref === pending.branch &&
+        p.head.sha === pending.sha &&
+        p.base.ref === base &&
+        p.head.repo?.full_name === repo,
     );
     if (!match) throw new Error('publication uncertain');
     return { ...pending, number: match.number, url: match.html_url };

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { github } from './github.js';
+import { github, checkGitHubResponse } from './github.js';
 import { dockerVerifier } from './verify.js';
 import { createWorker } from './work.js';
 
@@ -29,7 +29,7 @@ async function discover(env) {
       redirect: 'error',
       signal: AbortSignal.timeout(12000),
     });
-    if (!res.ok) throw new Error('repository list');
+    checkGitHubResponse(res);
     const body = await res.json();
     const entries = token ? body.repositories : body;
     for (const r of entries) {
@@ -40,7 +40,7 @@ async function discover(env) {
         r.disabled
       )
         continue;
-      if (!token && r.private !== false) continue;
+      if ((!token || env.PUBLIC_REPOS_ONLY === 'true') && r.private !== false) continue;
       result.push({
         name: r.name,
         full: r.full_name,
@@ -63,6 +63,7 @@ export function selectRepo(entries, org, text, pinned, profiles) {
   for (const m of text.matchAll(explicit)) {
     const owner = m[1] ?? m[3],
       name = (m[2] ?? m[4]).replace(/\.git$/i, '');
+    if (!m[1] && lower(owner) !== lower(org) && /\.(?:java|jsx?|tsx?|py|md)$/i.test(name)) continue;
     if (lower(owner) !== lower(org) || !byName.has(lower(name))) throw new Error('unknown repo');
     matches.add(byName.get(lower(name)));
   }
@@ -85,6 +86,8 @@ export function selectRepo(entries, org, text, pinned, profiles) {
 export function registry(env, models, load = discover) {
   if (!env.TASK_ORG || !safeName.test(env.TASK_ORG)) throw new Error('invalid org');
   const profiles = JSON.parse(env.TASK_REPOSITORIES || '{}');
+  const profilesOnly = env.TASK_PROFILE_ONLY === 'true';
+  if (profilesOnly && !Object.keys(profiles).length) throw new Error('repository profiles required');
   let cache,
     pending,
     expires = 0;
@@ -92,9 +95,9 @@ export function registry(env, models, load = discover) {
     if (Date.now() < expires) return cache;
     pending ??= load(env)
       .then((entries) => {
-        cache = entries;
+        cache = profilesOnly ? entries.filter((item) => Object.hasOwn(profiles, item.full)) : entries;
         expires = Date.now() + discoveryTTL;
-        return entries;
+        return cache;
       })
       .finally(() => {
         pending = null;
@@ -107,6 +110,27 @@ export function registry(env, models, load = discover) {
     const selected = selectRepo(await list(), env.TASK_ORG, text, pinned, profiles);
     if (selected?.private && !event.privateThread) throw new Error('private repo');
     return selected?.full;
+  }
+  function mentions(text) {
+    const tokens = lower(text).match(/[a-z0-9_.-]+/g) ?? [];
+    const prefix = lower(env.TASK_ORG).split('-')[0] + '-';
+    if (tokens.some((token) => token.startsWith(prefix) || token === lower(env.TASK_ORG))) return true;
+    if (cache?.some((item) => tokens.includes(lower(item.name)))) return true;
+    return Object.entries(profiles).some(
+      ([repo, profile]) =>
+        tokens.includes(lower(repo.split('/').at(-1))) ||
+        profile.aliases?.some(
+          (alias) => tokens.includes(lower(alias)) || (/[가-힣]/.test(alias) && text.includes(alias)),
+        ),
+    );
+  }
+  async function choices(event) {
+    // 비공개 저장소 이름은 지정 없이 목록으로 안내하지 않는다
+    if (event.memberOnly) return [];
+    return (await list())
+      .filter((item) => !item.private)
+      .slice(0, 8)
+      .map((item) => item.name);
   }
   async function target(repo) {
     const item = (await list()).find((r) => r.full === repo);
@@ -138,5 +162,5 @@ export function registry(env, models, load = discover) {
     const options = job.task.repo ? await target(job.task.repo) : {};
     return createWorker({ models, ...options })(job);
   }
-  return { list, select, target, work };
+  return { list, select, target, work, mentions, choices };
 }
