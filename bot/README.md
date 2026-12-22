@@ -181,7 +181,8 @@ AWS 권한과 Discord 토큰은 필요 없다
 3. 실행 중인 `safori-ai`의 사용자 `1000:1000`, 읽기 전용 루트 파일시스템과 `unless-stopped` 재시작 정책을 확인한다
    네트워크는 `safori-*` 한 개 또는 `safori-blue`와 `safori-green` 두 개를 함께 사용한다
    호스트에 포트를 공개하지 않고 `/config`와 `/etc/ssl/certs/ca-certificates.crt`는 읽기 전용, `/state`는 읽기와 쓰기가 가능한 바인드 마운트로 사용한다
-   설정은 `/config/bot.env`, SQLite와 Codex 로그인 상태는 `/state`에 유지한다
+   `HOME=/tmp`에는 쓰기 가능한 컨테이너 전용 tmpfs를 연결한다
+   설정은 `/config/bot.env`에 두고 SQLite와 `CODEX_HOME=/state/codex`의 로그인 상태는 영속 디스크에 유지한다
 4. GitHub 환경 `bot-alpha`에 배포 승인자를 지정하고 배포 브랜치를 `feat/14-discord-tasks`와 `main`으로 제한한다
    환경 시크릿 `BOT_AWS_ROLE_TO_ASSUME`에 봇 전용 역할 ARN을, `BOT_ALPHA_INSTANCE_ID`에 해당 인스턴스 ID를 등록한다
 5. 역할의 OIDC 신뢰 조건은 대상 `sts.amazonaws.com`과 이 저장소의 `bot-alpha` 환경으로 제한한다

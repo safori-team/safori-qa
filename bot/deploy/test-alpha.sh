@@ -42,9 +42,12 @@ export PATH="$work/bin:$PATH"
 cat > "$work/config/discord.cjs" <<'JS'
 const { Client, Events, ChannelType } = require('/opt/bot/node_modules/discord.js');
 const fs = require('node:fs');
+const assert = require('node:assert/strict');
 Client.prototype.login = async function () {
+  assert.equal(process.env.HOME, '/tmp');
+  assert.equal(process.env.CODEX_HOME, '/state/codex');
   fs.accessSync(process.env.CODEX_HOME + '/session-marker');
-  fs.mkdtempSync('/tmp/qa-');
+  fs.mkdtempSync(process.env.HOME + '/qa-');
   this.channels.fetch = async () => ({ type: ChannelType.GuildText, guildId: 'test' });
   this.emit(Events.ClientReady, this);
   setInterval(() => {}, 10000);
@@ -62,8 +65,10 @@ done
 unrelated=$(docker run -d --network none --name safori-ai-before-1700000001-copy "$TEST_IMAGE" true)
 docker wait "${stale[@]}" "$unrelated" >/dev/null
 unused=$("$REAL_DOCKER" create --name safori-ai-before-1700000004 "$TEST_IMAGE" true)
+# 기존 컨테이너의 경로는 배포 후보 이미지의 기본값과 독립적으로 설정한다
 old=$(docker run -d --name safori-ai --network safori-blue --restart unless-stopped \
   --user 1000:1000 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+  --env HOME=/tmp --env CODEX_HOME=/state/codex \
   -v "$work/config:/config:ro" -v "$work/state:/state" -v "$cert:$cert:ro" \
   "$TEST_IMAGE" node -e 'process.on("SIGTERM", () => process.exit()); setInterval(() => {}, 10000)')
 docker network connect safori-green "$old"
