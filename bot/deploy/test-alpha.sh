@@ -52,7 +52,8 @@ Client.prototype.login = async function () {
 JS
 touch "$work/config/bot.env"
 cert=/etc/ssl/certs/ca-certificates.crt
-docker network create --internal safori-ci
+docker network create --internal safori-blue
+docker network create --internal safori-green
 # 종료된 봇 백업과 이름이 비슷한 다른 컨테이너를 구분한다
 stale=()
 for stamp in 1700000001 1700000002 1700000003; do
@@ -61,10 +62,25 @@ done
 unrelated=$(docker run -d --network none --name safori-ai-before-1700000001-copy "$TEST_IMAGE" true)
 docker wait "${stale[@]}" "$unrelated" >/dev/null
 unused=$("$REAL_DOCKER" create --name safori-ai-before-1700000004 "$TEST_IMAGE" true)
-old=$(docker run -d --name safori-ai --network safori-ci --restart unless-stopped \
+old=$(docker run -d --name safori-ai --network safori-blue --restart unless-stopped \
   --user 1000:1000 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
   -v "$work/config:/config:ro" -v "$work/state:/state" -v "$cert:$cert:ro" \
   "$TEST_IMAGE" node -e 'process.on("SIGTERM", () => process.exit()); setInterval(() => {}, 10000)')
+docker network connect safori-green "$old"
+
+check_networks() {
+  docker inspect "$1" | jq -e '.[0] | .HostConfig.NetworkMode == "safori-blue" and
+    (.NetworkSettings.Networks | keys) == ["safori-blue", "safori-green"]' >/dev/null
+}
+check_networks "$old"
+
+# 허용되지 않은 추가 연결을 발견하면 기존 봇을 중지하지 않는다
+docker network create --internal safori-unexpected
+docker network connect safori-unexpected "$old"
+if sh "$work/deploy.sh" > "$work/network.log" 2>&1; then exit 1; fi
+grep -Fq '기존 봇의 실행 설정 확인 필요 네트워크' "$work/network.log"
+docker network disconnect safori-unexpected "$old"
+docker network rm safori-unexpected
 
 # 같은 이름 규칙의 백업이 실행 중이면 교체와 정리를 시작하지 않는다
 active=$(docker run -d --network none --name safori-ai-before-1700000005 "$TEST_IMAGE" sleep 120)
@@ -78,6 +94,7 @@ if sh "$work/deploy.sh" > "$work/failure.log" 2>&1; then exit 1; fi
 cat "$work/failure.log"
 grep -Fq '새 봇 종료' "$work/failure.log"
 [[ "$(docker inspect -f '{{.Id}} {{.State.Running}}' safori-ai)" == "$old true" ]]
+check_networks "$old"
 docker inspect "${stale[@]}" >/dev/null
 
 cat > "$work/config/bot.env" <<'ENV'
@@ -90,7 +107,8 @@ NODE_OPTIONS=--require=/config/discord.cjs
 ENV
 sh "$work/deploy.sh"
 [[ "$(docker inspect -f '{{.State.Status}} {{.Name}}' "$old")" == 'exited /safori-ai-before-'* ]]
-[[ "$(docker inspect -f '{{.State.Running}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.RestartPolicy.Name}} {{.HostConfig.NetworkMode}}' safori-ai)" == 'true true unless-stopped safori-ci' ]]
+[[ "$(docker inspect -f '{{.State.Running}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.RestartPolicy.Name}}' safori-ai)" == 'true true unless-stopped' ]]
+check_networks safori-ai
 test -s "$work/state/tasks.sqlite"
 for id in "${stale[@]}"; do
   [[ -z "$(docker ps -aq --filter "id=$id")" ]]
@@ -99,4 +117,4 @@ done
 [[ "$(docker inspect -f '{{.State.Status}}' "$unused")" == created ]]
 docker rm "$unrelated" "$unused"
 docker rm -f safori-ai "$old"
-docker network rm safori-ci
+docker network rm safori-blue safori-green

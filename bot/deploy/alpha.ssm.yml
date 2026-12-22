@@ -43,20 +43,34 @@ mainSteps:
           def homes(info):
               return sorted(e for e in info["Config"]["Env"] if e.startswith(("HOME=", "CODEX_HOME=")))
 
+          def networks(info):
+              return set(info["NetworkSettings"]["Networks"])
+
           # 기존 봇이 실행 중인 호스트에서만 교체한다
           current = inspect(name)
           old = current["Id"]
           host = current["HostConfig"]
           network = host["NetworkMode"]
+          connected = networks(current)
+          def same_networks(info):
+              return info["HostConfig"]["NetworkMode"] == network and networks(info) == connected
+
           required = {"/config": ("bind", False), "/state": ("bind", True),
                       "/etc/ssl/certs/ca-certificates.crt": ("bind", False)}
-          if (current["State"]["Status"] != "running" or current["Config"]["User"] != "1000:1000"
-                  or not host["ReadonlyRootfs"] or host["PortBindings"] or host["AutoRemove"]
-                  or host["RestartPolicy"]["Name"] != "unless-stopped"
-                  or not re.fullmatch(r"safori-[a-z0-9-]+", network)
-                  or set(current["NetworkSettings"]["Networks"]) != {network}
-                  or {k: v[:2] for k, v in mounts(current).items()} != required):
-              raise SystemExit("기존 봇의 실행 설정 확인 필요")
+          checks = {
+              "상태": current["State"]["Status"] == "running",
+              "사용자": current["Config"]["User"] == "1000:1000",
+              "루트 읽기 전용": host["ReadonlyRootfs"],
+              "포트": not host["PortBindings"],
+              "자동 삭제": not host["AutoRemove"],
+              "재시작 정책": host["RestartPolicy"]["Name"] == "unless-stopped",
+              "네트워크": re.fullmatch(r"safori-[a-z0-9-]+", network) and network in connected
+                        and connected in ({network}, {"safori-blue", "safori-green"}),
+              "마운트": {k: v[:2] for k, v in mounts(current).items()} == required,
+          }
+          failed = [key for key, ok in checks.items() if not ok]
+          if failed:
+              raise SystemExit("기존 봇의 실행 설정 확인 필요 " + ", ".join(failed))
           backup_pattern = "^/" + name + "-before-[0-9]{10}$"
           if (docker("ps", "-q", "--filter", "name=" + backup_pattern)
                   or docker("ps", "-aq", "--filter", f"name=^/({name}[.]next|{repo}([.].*)?)$")):
@@ -93,11 +107,15 @@ mainSteps:
           candidate = docker("create", *options, image)
           stopped = renamed = False
           try:
+              for extra in sorted(connected - {network}):
+                  docker("network", "connect", extra, candidate)
               staged = inspect(candidate)
+              if not same_networks(staged):
+                  raise SystemExit("새 컨테이너의 네트워크 불일치")
               if mounts(staged) != mounts(current) or homes(staged) != homes(current):
                   raise SystemExit("새 컨테이너의 마운트 또는 로그인 경로 불일치")
               live = inspect(name)
-              if live["Id"] != old or live["State"]["Status"] != "running":
+              if live["Id"] != old or live["State"]["Status"] != "running" or not same_networks(live):
                   raise SystemExit("배포 도중 기존 봇 상태가 변경됨")
               docker("stop", "--time", "20", old)
               stopped = True
@@ -106,8 +124,11 @@ mainSteps:
               docker("rename", candidate, name)
               docker("start", candidate)
               for _ in range(45):
-                  if inspect(candidate)["State"]["Status"] != "running":
+                  running = inspect(candidate)
+                  if running["State"]["Status"] != "running":
                       raise SystemExit("새 봇 종료")
+                  if not same_networks(running):
+                      raise SystemExit("새 컨테이너의 네트워크 불일치")
                   if "Discord task bot ready. Draft publishing:" in docker("logs", "--tail", "100", candidate):
                       docker("update", "--restart", "unless-stopped", candidate)
                       break

@@ -178,7 +178,8 @@ AWS 권한과 Discord 토큰은 필요 없다
 
 1. 서울 리전에 태그를 덮어쓸 수 없는 ECR 저장소 `safori-qa-discord-bot`과 [SSM 명령 문서](deploy/alpha.ssm.yml) `SaforiQaDeployBotAlpha`를 만든다
 2. alpha 인스턴스에 Docker, Python 3, AWS CLI, `flock`, SSM Agent `3.3.2746.0` 이상과 해당 ECR 저장소의 이미지 읽기 권한을 준비한다
-3. 실행 중인 `safori-ai`의 사용자 `1000:1000`, 읽기 전용 루트 파일시스템, `unless-stopped` 재시작 정책과 단일 `safori-*` 네트워크를 확인한다
+3. 실행 중인 `safori-ai`의 사용자 `1000:1000`, 읽기 전용 루트 파일시스템과 `unless-stopped` 재시작 정책을 확인한다
+   네트워크는 `safori-*` 한 개 또는 `safori-blue`와 `safori-green` 두 개를 함께 사용한다
    호스트에 포트를 공개하지 않고 `/config`와 `/etc/ssl/certs/ca-certificates.crt`는 읽기 전용, `/state`는 읽기와 쓰기가 가능한 바인드 마운트로 사용한다
    설정은 `/config/bot.env`, SQLite와 Codex 로그인 상태는 `/state`에 유지한다
 4. GitHub 환경 `bot-alpha`에 배포 승인자를 지정하고 배포 브랜치를 `feat/14-discord-tasks`와 `main`으로 제한한다
@@ -191,7 +192,8 @@ AWS 권한과 Discord 토큰은 필요 없다
 
 승인 시 브랜치의 최신 커밋인지 확인하고 검증한 이미지를 ECR에 올린다
 SSM 문서에 이미지 다이제스트와 `CurrentContainer=safori-ai`를 전달한다
-대상이 없거나 새 컨테이너의 마운트와 로그인 경로가 일치하지 않으면 교체를 중단한다
+기존 봇의 기본 네트워크와 추가 연결을 새 컨테이너에 구성한다
+대상이 없거나 네트워크, 마운트, 로그인 경로가 일치하지 않으면 기존 봇을 중지하기 전에 교체를 중단한다
 기존 봇을 중지해 `safori-ai-before-<Unix 시각>`으로 보관한 뒤 새 봇을 `safori-ai`로 실행한다
 새 봇이 종료되거나 90초 안에 Discord 연결과 채널 확인이 끝나지 않으면 새 컨테이너를 제거하고 기존 이름과 실행 상태를 복구한다
 교체에 성공하면 직전 컨테이너 하나를 보관하고 `safori-ai-before-` 뒤에 10자리 Unix 시각이 붙은 다른 종료된 백업 컨테이너만 삭제한다
