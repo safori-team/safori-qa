@@ -228,3 +228,8 @@ test('종단 흐름: 자연어 요청 → 모델 전환 → 검증 → 같은 Dr
   assert.deepEqual(executed, ['openai', 'openai', 'claude', 'openai', 'openai']);
   assert.equal(store.get('thread').pr.number, 123);
 });
+
+test('크기 또는 모드 제한으로 목록에서 제외된 파일도 새 파일로 덮어쓰지 않는다', () => {
+  const tree = { ...snapshot, existing: new Set([regression.path]) };
+  assert.throws(() => editFiles([regression], sources, tree, prefixes), /edit mismatch/);
+});

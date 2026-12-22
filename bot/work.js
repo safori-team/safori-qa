@@ -23,7 +23,12 @@ export function editFiles(edits, sources, snapshot, prefixes) {
     )
       throw new Error('invalid edit');
     const current = changes[path] ?? sources[path];
-    if (current == null && !before && !snapshot.entries.some((e) => e.path === path)) {
+    if (
+      current == null &&
+      before === '' &&
+      !snapshot.existing?.has(path) &&
+      !snapshot.entries.some((e) => e.path === path)
+    ) {
       changes[path] = after;
     } else if (current && before && current.split(before).length === 2) {
       changes[path] = current.replace(before, () => after);

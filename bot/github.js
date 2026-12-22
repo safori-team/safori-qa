@@ -124,7 +124,7 @@ export async function github(env, api, identify) {
     const entries = tree.tree.filter(
       (f) => f.mode === '100644' && allowed(f.path, prefixes) && f.size <= 48000,
     );
-    return { sha, baseSha, entries };
+    return { sha, baseSha, entries, existing: new Set(tree.tree.map((entry) => entry.path)) };
   }
   async function files(snapshot, paths, signal) {
     if (!Array.isArray(paths) || paths.length > 6) throw new Error('file selection');
@@ -182,7 +182,7 @@ export async function github(env, api, identify) {
       ? summary.trim()
       : file +
         (paths.length > 1 ? ' 외 ' + (paths.length - 1) + '개 파일' : '') +
-        (task.incident ? ' 장애 수정과 회귀 테스트' : ' 변경');
+        (task.incident || task.sentry ? ' 장애 수정과 회귀 테스트' : ' 변경');
     const post = (path, data) => api(path, signal, 'POST', data);
     if ((await ref(base, signal)) !== before.baseSha) throw new Error('changed base');
     if (previous) {
@@ -209,7 +209,7 @@ export async function github(env, api, identify) {
       })),
     });
     const commit = await post('/git/commits', {
-      message: (task.incident ? 'fix: ' : 'feat: ') + subject,
+      message: (task.incident || task.sentry ? 'fix: ' : 'feat: ') + subject,
       tree: tree.sha,
       parents: [before.sha],
     });
@@ -239,7 +239,9 @@ export async function github(env, api, identify) {
         '## 검증 결과',
         '- 기준 커밋 `' + before.baseSha + '`',
         '- 검증 기록 `' + artifactId + '`',
-        '- 격리 환경에서 저장소 검사 통과',
+        task.sentry
+          ? '- Sentry 알림 기반 변경 범위와 원문 일치 확인. 테스트는 저장소 CI 결과를 확인해 주세요.'
+          : '- 격리 환경에서 저장소 검사 통과',
         ...(task.incident ? ['- 배포본과 기준 브랜치에서 회귀 테스트 실패 후 수정본 통과'] : []),
         '',
         '변경 범위와 회귀 위험을 검토한 뒤 병합해 주세요',

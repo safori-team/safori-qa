@@ -1,4 +1,4 @@
-import { inbound, intent, scrub } from './policy.js';
+import { command, inbound, intent, scrub } from './policy.js';
 
 const environments = new Set(['alpha', 'user-dev', 'care-dev', 'development']);
 const productionEnvironments = new Set(['prod', 'production', 'user-prod', 'care-prod']);
@@ -140,7 +140,16 @@ async function httpCounts(read, signal, environment) {
   }
 }
 
-export function sentryDiscord({ config, store, models, readGrafana, readHttp, productionReaders }) {
+export function sentryDiscord({
+  config,
+  store,
+  models,
+  readGrafana,
+  readHttp,
+  productionReaders,
+  drafts,
+  access,
+}) {
   let running = 0;
   const waiting = [];
   const opening = new Map();
@@ -154,13 +163,28 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     if (waiting.length) waiting.shift()();
     else running--;
   }
+  async function limited(job) {
+    await acquire();
+    try {
+      return await job();
+    } finally {
+      release();
+    }
+  }
   async function followUp(message) {
     const thread = message.channel;
     if (!config || !thread?.isThread?.() || thread.type !== 11 || thread.id !== message.channelId) return;
     const channel = thread.parentId;
     const production = config.production.has(channel);
     if (!production && !config.channels.has(channel)) return;
-    const event = inbound(message, { guild: config.guild, channel, users: [], writers: [], operators: [] });
+    const event = inbound(message, {
+      users: [],
+      writers: [],
+      operators: [],
+      ...access,
+      guild: config.guild,
+      channel,
+    });
     if (!event || !store.hasAlert(thread.id) || store.seen('discord:' + event.id)) return;
     let context = store.alertChat(thread.id);
     if (!context) {
@@ -173,7 +197,7 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
       const environment = alertScope(scope, card);
       const group = store.discordGroup([config.guild, config.host, environment, issue].join(':'));
       if (group && group.thread !== thread.id) return;
-      context = { channel, environment, card };
+      context = { channel, environment, card, issue };
       store.saveAlertChat(thread.id, context);
     }
     const environment = alertScope(production, context.card);
@@ -182,10 +206,28 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     if (!text) return thread.send('이 알림에 대해 궁금한 내용을 멘션과 함께 적어 주세요.');
     if (text !== scrub(text)) return thread.send('민감한 정보를 지운 뒤 다시 질문해 주세요.');
     const decision = intent(text);
-    if (decision.write || decision.action === 'review' || decision.action === 'access')
-      return thread.send(
-        '이 스레드에서는 알림 분석과 조치 방법을 안내합니다. 저장소 작업은 작업 채널에서 요청해 주세요.',
-      );
+    const action = command(text);
+    const status = action === 'status' || decision.action === 'review' || decision.action === 'access';
+    const draft = /^(?:draft\s*pr|드래프트\s*pr)(?:\s*(?:생성|발행|진행|부탁))?[.!]*$/iu.test(text);
+    if (decision.write || draft || decision.noPublish || status || action === 'stop' || action === 'resume') {
+      if (!drafts) return thread.send('이 알림의 Draft PR 자동 발행 설정이 꺼져 있습니다.');
+      if (!context.issue) {
+        const original = await thread.fetchStarterMessage();
+        const parsed = sentryCard(original, config);
+        if (
+          !parsed ||
+          original.id !== thread.id ||
+          original.channelId !== channel ||
+          alertScope(parsed.production, parsed) !== environment
+        )
+          return;
+        context.issue = parsed.issue;
+        store.saveAlertChat(thread.id, context);
+      }
+      const group = store.discordGroup([config.guild, config.host, environment, context.issue].join(':'));
+      if (!group || group.thread !== thread.id || group.channel !== channel) return;
+      return drafts.run(thread, context, { ...event, status, noPublish: decision.noPublish }, limited);
+    }
     const key = thread.id + ':' + actor;
     const previous = conversations.get(key) ?? Promise.resolve();
     const job = previous
@@ -246,7 +288,7 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     return true;
   }
 
-  async function open(message, key, card, environment, metricsEnv) {
+  async function open(message, key, issue, card, environment, metricsEnv) {
     const group = store.discordGroup(key);
     const channels = environment === 'alpha' ? config.channels : config.production;
     if (
@@ -268,7 +310,7 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
         ' HTTP 응답을 확인하고 있어요',
     );
     store.startDiscordGroup(key, message.channelId, thread.id, receipt?.id);
-    store.saveAlertChat(thread.id, { channel: message.channelId, environment, card });
+    store.saveAlertChat(thread.id, { channel: message.channelId, environment, card, issue });
     return thread;
   }
 
@@ -284,7 +326,9 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
     if (store.seen(event)) return;
     // 동시 수신에도 첫 스레드가 확정될 때까지만 같은 이슈의 처리를 직렬화한다.
     const previous = opening.get(key) ?? Promise.resolve();
-    const pending = previous.catch(() => {}).then(() => open(message, key, card, environment, metricsEnv));
+    const pending = previous
+      .catch(() => {})
+      .then(() => open(message, key, issue, card, environment, metricsEnv));
     opening.set(key, pending);
     let thread;
     try {
@@ -333,6 +377,7 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
       await thread.send(result);
       store.saveAlertChat(thread.id, {
         channel: message.channelId,
+        issue,
         environment,
         card,
         active,
@@ -343,6 +388,8 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
       await thread.send(
         '분석 보류 · 지표 또는 모델 응답을 확인하지 못했어요\n원본 이슈에서 오류 발생 시각과 재현 조건을 확인해 주세요',
       );
+      return;
     }
+    if (drafts) await drafts.run(thread, store.alertChat(thread.id), null, limited);
   };
 }

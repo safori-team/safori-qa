@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { sentryCard, sentryDiscord, sentryDiscordSettings } from '../sentry-discord.js';
 import { openStore } from '../store.js';
 import { sentryReader } from '../monitoring.js';
+import { createSentryDrafts, sentryEvidence } from '../sentry-drafts.js';
 
 const c1 = '10000000000000001',
   c2 = '10000000000000002',
@@ -431,7 +432,7 @@ test('일반 스레드, 잘못된 채널, 멘션 없는 대화, 민감 정보, �
   await f.handle(mention(f, '<@42> password=private', 'sensitive'));
   await f.handle(mention(f, '<@42> 코드 수정해 줘', 'write'));
   assert.equal(f.data.length, 1);
-  assert.match(f.sent.at(-1), /작업 채널/);
+  assert.match(f.sent.at(-1), /발행 설정이 꺼져/);
   assert.doesNotMatch(f.sent.join(' '), /password=private/);
 });
 test('기존 알림 스레드는 과거 수신 기록과 원래 카드가 일치해야 대화할 수 있다', async (t) => {
@@ -445,4 +446,171 @@ test('기존 알림 스레드는 과거 수신 기록과 원래 카드가 일치
   assert.equal(f.data[0].card.status, 400);
   assert.equal(f.data[0].environment, 'prod');
   assert.equal(f.starts.length, 0);
+});
+
+const draftEnv = {
+  TASK_ORG: 'org',
+  GITHUB_APP_ID: '1',
+  SENTRY_READ_TOKEN: 'fake',
+  DISCORD_SENTRY_DRAFT_REPOS: '{"app":"org/Front"}',
+  SENTRY_ORG: 'example',
+};
+const path = 'shared/stats.ts';
+const change = { path, before: 'rows.length', after: 'rows?.length ?? 0' };
+const testEdit = {
+  path: 'shared/stats.test.ts',
+  before: '',
+  after: 'test("empty", () => expect(count(null)).toBe(0))',
+};
+function draftFixture(t, options = {}) {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const calls = [],
+    writes = [],
+    inputs = [];
+  const git = {
+    repo: 'org/Front',
+    base: 'dev',
+    prefixes: ['shared/'],
+    snapshot: async () => ({ sha: 'a', baseSha: 'a', entries: [{ path }], existing: new Set([path]) }),
+    files: async () => ({ [path]: 'const count = rows => rows.length;' }),
+    publish: async (task, snapshot, changes, artifact, signal, checkpoint) => {
+      calls.push('publish');
+      checkpoint({ branch: 'feat/task-' + task.thread, sha: 'b' });
+      writes.push(changes);
+      if (options.lost) throw Error('raw body');
+      return { url: 'draft/1', sha: 'b' };
+    },
+    reconcile: async () => ({ url: 'draft/1', sha: 'b' }),
+  };
+  const models = {
+    select: () => 'openai',
+    execute: async (_, prompt, data) => {
+      inputs.push(structuredClone(data));
+      if (!data.tools) {
+        calls.push('analysis');
+        if (options.failed) throw Error('failed');
+        return '첫 분석';
+      }
+      if (!data.sources[path]) return JSON.stringify({ tool: 'feature.read', paths: [path] });
+      return JSON.stringify({ edits: options.edits ?? [change, testEdit] });
+    },
+  };
+  const drafts = createSentryDrafts({
+    env: draftEnv,
+    store,
+    models,
+    evidence: async () => {
+      calls.push('lookup');
+      if (options.closed && calls.filter((s) => s === 'lookup').length > 1) throw Error('inactive');
+      return { repo: git.repo, locations: ['stats.ts'], login: true, mismatch: false };
+    },
+    repositories: {
+      sentryTarget: async (repo) => {
+        assert.equal(repo, git.repo);
+        calls.push('repository');
+        return git;
+      },
+    },
+  });
+  const access = { users: ['ops', 'writer'], writers: ['writer'], operators: ['ops'] };
+  return { ...fixture(t, { store, models, drafts, access }), calls, writes, inputs };
+}
+
+test('TestFlight 분석 후 같은 스레드에 Draft PR 하나만 게시하고 원문이나 코드가 Discord에 노출되지 않는다', async (t) => {
+  const f = draftFixture(t);
+  const first = testFlight(f.message(prod1));
+  await Promise.all([f.handle(first), f.handle(testFlight(f.message(prod2, '10000000000000005')))]);
+  assert.deepEqual(f.calls, ['analysis', 'lookup', 'repository', 'lookup', 'publish']);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(f.inputs[1].related, [path]);
+  assert.match(f.inputs[1].incident.analysis, /첫 분석/);
+  assert.match(f.sent.at(-1), /Draft PR.*draft\/1.*\n.*CI/);
+  assert.doesNotMatch(f.sent.join(' '), /rows|shared\/|격리 검증 통과|작업 채널/);
+  assert.equal(f.store.get(first.id).pr.sha, 'b');
+  await f.handle(mention(f, '<@42> Draft PR 올려줘', 'ask', 'ops'));
+  assert.match(f.sent.at(-1), /draft\/1/);
+  await f.handle(mention(f, '<@42> 수정해 줘', 'guest'));
+  assert.match(f.sent.at(-1), /권한/);
+  assert.equal(f.writes.length, 1);
+});
+
+test('분석 실패, 근거 변경, 원문 불일치, 허용 경로 이탈, 테스트 누락 시 발행하지 않는다', async (t) => {
+  for (const options of [
+    { failed: true },
+    { closed: true },
+    { edits: [change] },
+    { edits: [{ ...change, before: 'missing' }, testEdit] },
+    { edits: [change, { ...testEdit, path: 'private/stats.test.ts' }] },
+  ]) {
+    const f = draftFixture(t, options);
+    await f.handle(f.message());
+    assert.equal(f.writes.length, 0);
+    assert.match(f.sent.at(-1), /보류/);
+  }
+});
+
+test('응답 유실 후 운영자가 같은 알림에서 재요청하면 중복 발행 없이 기존 결과를 확인한다', async (t) => {
+  const f = draftFixture(t, { lost: true });
+  await f.handle(f.message());
+  assert.match(f.sent.at(-1), /중복 발행/);
+  await f.handle(mention(f, '<@42> 다시 수정해 줘', 'retry', 'ops'));
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.store.get(card.id).pending, undefined);
+  assert.match(f.sent.at(-1), /draft\/1/);
+  assert.doesNotMatch(f.sent.join(' '), /raw body/);
+});
+
+test('이전 버전에서 접수한 스레드도 원문과 그룹을 검증한 뒤 운영자가 같은 곳에서 자동 수정을 요청할 수 있다', async (t) => {
+  const f = draftFixture(t);
+  const old = fixture(t, { store: f.store, threads: f.threads });
+  const first = testFlight(old.message(prod1));
+  await old.handle(first);
+  const context = f.store.alertChat(first.id);
+  delete context.issue;
+  f.store.saveAlertChat(first.id, context);
+  const msg = mention(f, '<@42> Draft PR 생성해 줘', 'first', 'ops');
+  msg.channel.fetchStarterMessage = async () => first;
+  await f.handle(msg);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(f.inputs[0].additions, []);
+  await f.handle(mention(f, '<@42> PR 없이 수정해 줘', 'skip', 'writer'));
+  assert.equal(f.writes.length, 1);
+});
+
+test('Sentry API에서 미해결 상태, 환경, 프로젝트 일치를 확인하고 요청 본문은 버린다', async (t) => {
+  const group = { id: '123', status: 'unresolved', project: { id: '456', slug: 'app' } };
+  const event = {
+    groupID: '123',
+    projectID: '456',
+    tags: [
+      { key: 'environment', value: 'user-dev' },
+      { key: 'endpoint', value: 'POST /auth/sign-in' },
+      { key: 'http_status', value: '400' },
+    ],
+    contexts: { api: { requestBody: 'private', responseBody: { code: '4053' } } },
+  };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    assert.equal(new URL(url).host, 'sentry.io');
+    return Response.json(url.endsWith('/123/') ? group : event);
+  });
+  const lookup = () =>
+    sentryEvidence(
+      draftEnv,
+      { app: 'org/Front' },
+      '123',
+      { environment: 'user-dev', status: 400 },
+      AbortSignal.timeout(5000),
+    );
+  assert.deepEqual(await lookup(), { repo: 'org/Front', login: true, mismatch: true, locations: [] });
+  event.tags[0].value = 'production';
+  await assert.rejects(lookup(), /evidence/);
+  event.tags[0].value = 'user-dev';
+  event.projectID = '789';
+  await assert.rejects(lookup(), /evidence/);
+  group.project.slug = 'other';
+  await assert.rejects(lookup(), /unknown repo/);
+  group.status = 'resolved';
+  await assert.rejects(lookup(), /inactive/);
 });

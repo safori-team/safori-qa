@@ -13,6 +13,7 @@ import { httpMetricsReader } from './tempo.js';
 import { cloudflareReader } from './cloudflare.js';
 import { createAlerts } from './alerts.js';
 import { sentryDiscord, sentryDiscordSettings } from './sentry-discord.js';
+import { createSentryDrafts } from './sentry-drafts.js';
 
 process.umask(0o077);
 const env = process.env;
@@ -89,6 +90,8 @@ const readHttp = httpMetricsReader(env);
 const prod = { ...env, ALERT_ENV: 'prod', ALERT_ENVIRONMENTS: 'prod,production' };
 const handleSentry = sentryDiscord({
   config: sentryConfig,
+  access: config,
+  drafts: createSentryDrafts({ env, store, repositories, models }),
   store,
   models,
   readGrafana,
@@ -121,6 +124,7 @@ client.once(Events.ClientReady, async () => {
     setInterval(async () => {
       for (const task of store.published()) {
         try {
+          if (task.sentry) continue;
           if (task.reported === task.pr.sha) continue;
           const selected = repositories ? (await repositories.target(task.repo)).git : git;
           const result = await selected.checks(task.pr.sha, AbortSignal.timeout(15000));

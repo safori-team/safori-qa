@@ -247,3 +247,16 @@ test('등록한 프로필과 설치 목록이 모두 허용하는 저장소만 �
   await assert.rejects(r.target('org/Front'), /unknown repo/);
   assert.throws(() => registry({ ...config, TASK_REPOSITORIES: '{}' }, {}), /profiles required/);
 });
+
+test('Sentry 대상은 기존 앱 설치와 프로필이 모두 필요하고 보관된 저장소는 거부한다', async () => {
+  const settings = { ...shared, GITHUB_APP_ID: '1' };
+  for (const [config, items] of [
+    [shared, rows],
+    [settings, []],
+    [settings, [{ ...rows[1], archived: true }]],
+    [{ ...settings, TASK_REPOSITORIES: '{}' }, rows],
+  ]) {
+    const r = registry(config, {}, async () => items);
+    await assert.rejects(r.sentryTarget('org/Front'), /unknown repo/);
+  }
+});

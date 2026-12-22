@@ -187,5 +187,12 @@ export function registry(env, models, load = discover) {
     }
     return createWorker({ models, ...options })(job);
   }
-  return { list, select, target, work, mentions, choices };
+  // 알림 전용 발행은 앱 설치 목록과 기존 프로필의 교집합에만 허용한다.
+  async function sentryTarget(repo) {
+    const item = (await list()).find((entry) => entry.full === repo);
+    if (!env.GITHUB_APP_ID || !item || item.archived || !Object.hasOwn(profiles, repo))
+      throw new Error('unknown repo');
+    return (await target(repo, 'change')).git;
+  }
+  return { list, select, target, sentryTarget, work, mentions, choices };
 }
