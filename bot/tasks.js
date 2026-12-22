@@ -7,7 +7,7 @@ function status(task) {
 }
 const stopped = (task) => task?.state === 'stopped' || task?.state === 'done';
 
-export function createTasks({ store, discord, models, work, repo, autoFix = false }) {
+export function createTasks({ store, discord, models, work, repo, repositories, autoFix = false }) {
   const queues = new Map();
   const active = new Map();
   const waiting = new Map();
@@ -74,6 +74,7 @@ export function createTasks({ store, discord, models, work, repo, autoFix = fals
       incident: task?.incident?.evidence,
     };
     try {
+      if (repositories) data.repo = await repositories.select(text, task, event);
       const decision = await models.decide(data, request.provider, signal);
       signal.throwIfAborted();
       if (decision.action === 'ignore') return;
@@ -95,6 +96,15 @@ export function createTasks({ store, discord, models, work, repo, autoFix = fals
       if (stopped(task) || task?.state === 'handoff') return reply(status(task));
       if (!thread) thread = await discord.start(event.id);
       task ??= { thread, owner: event.actor, version: 0, history: [], state: 'ready' };
+      if (data.repo) task.repo = data.repo;
+      if (
+        repositories &&
+        !task.repo &&
+        (decision.pr || ['review', 'change', 'inspect'].includes(decision.action))
+      ) {
+        decision.action = 'clarify';
+        decision.question = '어느 저장소인가요? 저장소 이름이나 GitHub 링크를 적어 주세요.';
+      }
       const record = (detail) => store.record(thread, { version: task.version, event: event.id, ...detail });
       function checkpoint() {
         signal.throwIfAborted();
@@ -150,6 +160,14 @@ export function createTasks({ store, discord, models, work, repo, autoFix = fals
       return reply(answer);
     } catch (error) {
       if (controller.signal.aborted) return;
+      const selectionErrors = {
+        'unknown repo': '설치된 조직의 저장소 이름이나 링크를 확인해 주세요.',
+        'multiple repos': '한 스레드에서 저장소 하나만 지정해 주세요.',
+        'different repo': '이 스레드의 대상은 고정되어 있습니다. 다른 저장소는 새 스레드에서 요청해 주세요.',
+        'private repo': '비공개 저장소는 봇을 초대한 비공개 스레드에서 요청해 주세요.',
+        'repository list': 'GitHub 저장소 목록을 조회하지 못했습니다. 설치 권한을 확인해 주세요.',
+      };
+      if (Object.hasOwn(selectionErrors, error.message)) return reply(selectionErrors[error.message]);
       if (task) {
         const last = store.get(thread) ?? task;
         if (stopped(last)) return;

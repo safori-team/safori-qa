@@ -60,6 +60,22 @@ export function createWorker({ models, git, verify, publishEnabled }) {
         answer
       );
     }
+    if (action === 'inspect') {
+      const snapshot = await git.snapshot(task, signal);
+      const paths = snapshot.entries.slice(0, 800).map((e) => e.path);
+      const selected = parseJson(
+        await exec('읽을 파일을 목록에서 1~6개 선택해 {"paths":["..."]} JSON으로만 응답하라.', {
+          ...data,
+          paths,
+        }),
+      );
+      const sources = await git.files(snapshot, selected.paths, signal);
+      const result = await exec('선택한 코드만 근거로 답하라. 파일 경로와 확인 범위를 적어라.', {
+        ...data,
+        sources,
+      });
+      return git.repo + ' · ' + snapshot.sha.slice(0, 8) + '\n' + result;
+    }
     if (action !== 'change' || !verify) return '검증 환경이 연결되지 않아 변경을 보류했습니다.';
     if (task.pending) {
       task.pr = await git.reconcile(task.pending, signal);

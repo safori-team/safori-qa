@@ -70,3 +70,32 @@ docker image inspect --format '{{.Id}}' safori-qa-verify:local
 ## 검증과 제한
 
 루트에서 `npm ci && npm test`로 기존 QA와 봇 테스트를 함께 실행한다. 봇 폴더의 `npm test`는 봇만 검사한다. 테스트는 임시 SQLite, 로컬 HTTP, 모의 모델과 GitHub를 사용한다. 실제 Discord·모델·GitHub App 연결, 서버 언어별 검증 이미지와 미러 동기화, 운영 관찰은 별도다. 재시작 시 진행 중이던 작업은 자동 재발행하지 않고 인계한다. 메모리 대기열은 재시작 시 소실될 수 있다. 아직 분산 작업 큐, 다중 인스턴스, 자동 요금 제한은 제공하지 않는다.
+
+## 조직 내 여러 저장소 연결
+
+`TASK_ORG`가 있으면 단일 저장소 설정 대신 GitHub App 설치 목록을 5분간 캐시한다. 조직에서 All repositories를 선택하면 새 저장소도 목록에 포함된다. 설치 범위 조회에는 메타데이터 권한만, 개별 작업에는 해당 저장소만 지정한 설치 토큰을 쓴다. App이 없을 때는 명시적으로 `PUBLIC_REPOS_ONLY=true`를 설정해야 공개 저장소를 익명으로 조회한다. API 사용량 한도가 낮고 쓰기는 지원하지 않는다.
+
+- “example-api PR 42 검토해 줘” 또는 GitHub 링크로 스레드 대상을 지정한다. 대상이 없으면 봇이 다시 묻는다. 저장소를 바꾸려면 새 스레드를 시작한다. 비공개 저장소는 봇을 초대한 비공개 스레드에서만 허용한다. 스레드 구성원 전원이 해당 코드와 분석 결과를 볼 권한이 있는지 확인한다.
+- 아래 설정에서는 장애를 `example/api`로만 전달한다. 별칭은 충돌하지 않는 명칭으로 정한다. 기본 브랜치는 GitHub의 기본값이고, `base`로 변경할 수 있다. 조회할 수 있는 파일은 허용된 경로와 형식으로 제한한다.
+
+```dotenv
+TASK_ORG=example
+INCIDENT_REPOSITORY=example/api
+TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","paths":["src/main/java/","src/test/java/"],"publish":false}}'
+```
+
+저장소별로 신뢰하는 로컬 bare 경로 `mirror`와 고정 Docker 이미지 ID `image`를 모두 설정해야 변경을 검증할 수 있다. 발행에는 GitHub App, 전역 `PUBLISH_DRAFT=true`, 저장소별 `publish=true`까지 필요하다. 보관된 저장소는 검증과 발행을 비활성화한다. 조직 설치만으로 임의 저장소의 코드를 실행하지 않는다.
+
+### 아웃바운드 모니터링
+
+`ALERT_PORT`를 비우고 아래 항목을 설정하면 60초마다 HTTPS로 읽는다. 환경과 경로 매핑은 웹훅 방식과 동일하다. Discord 당직자 ID와 `INCIDENT_REPOSITORY`를 먼저 설정한다. 두 소스는 독립적으로 동작한다.
+
+- Sentry는 `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_READ_TOKEN`(내부 통합의 Project Read)을 사용한다. 최근 5분, 최대 100개 오류의 환경·라우트·상태 태그를 확인한다. 같은 이벤트 ID는 재처리하지 않는다.
+- Grafana Cloud는 `GRAFANA_URL=https://<stack>.grafana.net`과 `GRAFANA_READ_TOKEN`(알림 및 데이터 소스 조회 가능한 서비스 계정)을 쓴다. Grafana 관리 활성 알림만 읽는다. Asserts 알림은 `MONITOR_SERVICE`와 service, asserts_env, asserts_request_context 매핑이 일치해야 한다. 알림이 목록에서 사라져도 자동 복구로 간주하지 않는다. 복구 확인이 필요하면 서명된 웹훅을 병행한다.
+- Loki가 여러 개면 `LOKI_UID`를 지정한다. `LOKI_SELECTOR`는 해당 환경과 서비스로 제한한다. OTel 속성에 trace_id가 있으면 `LOKI_TRACE_LABEL=true`를 사용한다. 정확한 추적 ID·배포 SHA·라우트·HTTP 5xx·Java 예외 프레임이 모두 일치해야 수정 근거로 쓴다.
+
+### 실행 컨테이너
+
+`Dockerfile.runtime`은 bot 디렉터리에서 빌드한다. 빌드 컨텍스트에는 package*.json과 런타임 *.js만 포함한다. `/config/bot.env`는 읽기 전용, `/state`는 UID 1000 전용 영속 볼륨으로 지정하고 `TASK_DB=/state/tasks.sqlite`와 `/state/codex` 디렉터리를 준비한다. Codex는 동일한 사용자와 볼륨으로 직접 로그인한다. Docker 소켓과 호스트 자격 증명은 마운트하지 않는다. 별도 검증기를 준비하지 않은 컨테이너는 조회와 분석만 수행한다. Discord 연결은 동시에 한 곳에서만 실행한다.
+
+Java 17 검증 이미지는 신뢰할 수 있는 Gradle 8.11.1 서버의 build.gradle, settings.gradle만 있는 별도 디렉터리를 컨텍스트로 사용해 `docker build -f bot/Dockerfile.gradle <경로>`로 빌드한다. 의존성을 바꾸면 이미지를 다시 준비하고 테스트를 실행한 뒤 이미지 ID를 갱신한다.

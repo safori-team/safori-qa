@@ -1,3 +1,5 @@
+const PRIVATE_THREAD_TYPE = 12;
+
 // Discord의 실제 작성자·대화 범위가 권한의 출처다. 모델과 인용문은 권한을 부여하지 않는다.
 export function inbound(message, config) {
   const channel = message.channel;
@@ -18,6 +20,7 @@ export function inbound(message, config) {
     id: message.id,
     thread: thread ? channel.id : null,
     actor: message.author.id,
+    privateThread: thread && channel.type === PRIVATE_THREAD_TYPE,
     text: message.content.trim(),
     writer: config.writers.includes(message.author.id),
     operator: config.operators.includes(message.author.id),
@@ -30,7 +33,8 @@ export function scrub(input) {
       /(?:Authorization|Bearer|password|api[_-]?key|cookie|access[_-]?token)\s*[:= ]+[^\n]+/gi,
       '[비공개]',
     )
-    .replace(/(?:gh[pousr]_|github_pat_|sk-|AIza)[\w-]{12,}/g, '[비공개]')
+    .replace(/(?:gh[pousr]_|github_pat_|sk-|AIza|AQ\.|glsa_|sntrys_|sntryu_)[\w-]{12,}/g, '[비공개]')
+    .replace(/\b[\w-]{22,30}\.[\w-]{6}\.[\w-]{24,}\b/g, '[비공개]')
     .replace(/\b01[016789][- .]?\d{3,4}[- .]?\d{4}\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[비공개]')
     .replace(/(?:일기\s*본문|상담\s*(?:내용|원문)|음성\s*원문|SQL)\s*[:=][^\n]*/gi, '[비공개]');
 }
@@ -81,6 +85,7 @@ export const actions = [
   'clarify',
   'answer',
   'review',
+  'inspect',
   'change',
   'stop',
   'status',

@@ -4,8 +4,10 @@ import { createModels } from './models.js';
 import { inbound } from './policy.js';
 import { createTasks } from './tasks.js';
 import { createWorker } from './work.js';
+import { registry } from './repositories.js';
 import { github } from './github.js';
 import { dockerVerifier } from './verify.js';
+import { monitoring, configureLoki } from './monitoring.js';
 import { createAlerts } from './alerts.js';
 
 process.umask(0o077);
@@ -31,11 +33,12 @@ const client = new Client({
 });
 const store = openStore(env.TASK_DB ?? './data/tasks.sqlite');
 const models = createModels(env);
-const git = await github(env);
+const repositories = env.TASK_ORG ? registry(env, models) : null;
+const git = repositories ? null : await github(env);
 const verify = dockerVerifier(env);
 const publishEnabled = env.PUBLISH_DRAFT === 'true';
-if (publishEnabled && (!git || !verify)) throw new Error('missing GitHub or verifier');
-const work = createWorker({ models, git, verify, publishEnabled });
+if (publishEnabled && !repositories && (!git || !verify)) throw new Error('missing GitHub or verifier');
+const work = repositories?.work ?? createWorker({ models, git, verify, publishEnabled });
 let root;
 const discord = {
   async start(id) {
@@ -72,6 +75,7 @@ const tasks = createTasks({
   models,
   work,
   repo: git?.repo,
+  repositories,
   autoFix: env.AUTO_FIX === 'true',
 });
 client.once(Events.ClientReady, async () => {
@@ -79,12 +83,13 @@ client.once(Events.ClientReady, async () => {
   if (root?.type !== ChannelType.GuildText || root.guildId !== config.guild) throw new Error('check channel');
   store.clean();
   setInterval(() => store.clean(), 86400000).unref();
-  if (git && env.REPORT_CHECKS === 'true') {
+  if ((git || repositories) && env.REPORT_CHECKS === 'true') {
     setInterval(async () => {
       for (const task of store.published()) {
         try {
           if (task.reported === task.pr.sha) continue;
-          const result = await git.checks(task.pr.sha, AbortSignal.timeout(15000));
+          const selected = repositories ? (await repositories.target(task.repo)).git : git;
+          const result = await selected.checks(task.pr.sha, AbortSignal.timeout(15000));
           const latest = store.get(task.thread);
           if (!result || latest.pr?.sha !== task.pr.sha) continue;
           await discord.send(
@@ -100,18 +105,37 @@ client.once(Events.ClientReady, async () => {
       }
     }, 60000).unref();
   }
-  if (env.ALERT_PORT) {
+  const pollEnabled = !!(env.SENTRY_READ_TOKEN || env.GRAFANA_READ_TOKEN);
+  if (env.ALERT_PORT || pollEnabled) {
     if (
       !env.ALERT_ENV ||
       !env.ALERT_ROUTES ||
       !env.ALERT_ENVIRONMENTS ||
       !config.operators.length ||
-      !(env.GRAFANA_SECRET || env.SENTRY_SECRET)
+      (env.ALERT_PORT && !(env.GRAFANA_SECRET || env.SENTRY_SECRET))
     )
       throw new Error('alert configuration');
     JSON.parse(env.ALERT_ROUTES);
     const alerts = createAlerts({ env, store, discord, tasks });
-    alerts.server.listen(Number(env.ALERT_PORT), '127.0.0.1');
+    if (env.ALERT_PORT) alerts.server.listen(Number(env.ALERT_PORT), '127.0.0.1');
+    if (pollEnabled) {
+      const poll = monitoring(env, alerts.receive);
+      let busy = false;
+      const run = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          if (env.GRAFANA_READ_TOKEN && !env.LOKI_URL)
+            await configureLoki(env).catch(() => console.error('Loki unavailable'));
+          for (const result of await poll())
+            if (!result.ok) console.error(result.source + ' poll failed ' + result.reason);
+        } finally {
+          busy = false;
+        }
+      };
+      run().catch(() => console.error('monitoring failed'));
+      setInterval(() => run().catch(() => console.error('monitoring failed')), 60000).unref();
+    }
     setInterval(() => alerts.tick().catch(() => console.error('paging failed')), 30000).unref();
   }
   console.log('Discord task bot ready. Draft publishing:', publishEnabled);

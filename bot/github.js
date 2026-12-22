@@ -19,8 +19,19 @@ export async function github(env, api) {
   const repo = env.TASK_REPOSITORY;
   const base = env.TASK_BASE;
   const prefixes = env.TASK_PATHS?.split(',').map((p) => p.trim()) ?? [];
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[\w-]+$/.test(base) || !prefixes.length)
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^(?!.*\.\.)[\w.-]+(?:\/[\w.-]+)*$/.test(base) || !prefixes.length)
     throw new Error('repository config');
+  if (!api && !env.GITHUB_APP_ID && env.PUBLIC_REPOS_ONLY === 'true') {
+    api = async (path, signal, method = 'GET') => {
+      if (method !== 'GET') throw new Error('read only');
+      const res = await fetch('https://api.github.com/repos/' + repo + path, {
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+      });
+      if (!res.ok) throw new Error('github ' + res.status);
+      return res.json();
+    };
+  }
   if (!api) {
     const { createAppAuth } = await import('@octokit/auth-app');
     const auth = createAppAuth({

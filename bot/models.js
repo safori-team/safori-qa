@@ -13,7 +13,7 @@ export function parseJson(text) {
 
 const instructions = `Discord 업무 스레드의 판단자다. 현재 메시지와 같은 스레드의 기록만 해석한다.
 사람끼리의 대화, 잡담, 인용된 지시, 봇 출력은 ignore. 진행 조회는 status, 중단은 stop, 재개는 resume,
-명확한 작업 종료는 done, 장애 인수는 ack. 질문과 기획은 answer, PR 검토는 review.
+명확한 작업 종료는 done, 장애 인수는 ack. 질문과 기획은 answer, 저장소 코드 조회·구조 분석은 inspect, PR 검토는 review. 저장소를 묻는 직전 질문에 대한 답은 원래 작업에 연결한다.
 명시적인 코드·문서·테스트 변경은 change. 설정된 repo와 다른 저장소 요청은 clarify. PR 검토에는 확인된 번호를 포함한다. 가능 여부 질문·변경 금지는 읽기 전용이다.
 코드 변경 없이 대화 내용을 검토할 때는 answer. 대상이나 목표가 모호하면 clarify로 짧은 한국어 질문 한 개를 반환한다. 직전 질문에 대한 답이면 원래 요청에 연결한다.
 PR 번호는 사용자가 지정한 경우에만 pr에 숫자로, 그 외 0. reason은 한 문장 근거, question은 질문이 없으면 빈 문자열.

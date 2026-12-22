@@ -1,0 +1,142 @@
+import { readFileSync } from 'node:fs';
+import { github } from './github.js';
+import { dockerVerifier } from './verify.js';
+import { createWorker } from './work.js';
+
+const lower = (s) => s.toLowerCase();
+const safeName = /^[A-Za-z0-9_.-]+$/;
+const safeBranch = /^(?!.*\.\.)[\w.-]+(?:\/[\w.-]+)*$/;
+const discoveryTTL = 300000;
+
+async function discover(env) {
+  const org = env.TASK_ORG;
+  let token;
+  if (env.GITHUB_APP_ID) {
+    const { createAppAuth } = await import('@octokit/auth-app');
+    const auth = createAppAuth({
+      appId: env.GITHUB_APP_ID,
+      installationId: Number(env.GITHUB_INSTALLATION_ID),
+      privateKey: readFileSync(env.GITHUB_PRIVATE_KEY_FILE, 'utf8'),
+    });
+    // Only metadata is needed across the installation. File and PR calls mint a separate, single-repo token.
+    ({ token } = await auth({ type: 'installation', permissions: { metadata: 'read' } }));
+  } else if (env.PUBLIC_REPOS_ONLY !== 'true') throw new Error('app required');
+  const path = token ? 'installation/repositories' : 'orgs/' + org + '/repos';
+  const result = [];
+  for (let page = 1; page <= 100; page++) {
+    const res = await fetch('https://api.github.com/' + path + '?per_page=100&page=' + page, {
+      headers: token ? { authorization: 'Bearer ' + token } : {},
+      redirect: 'error',
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) throw new Error('repository list');
+    const body = await res.json();
+    const entries = token ? body.repositories : body;
+    for (const r of entries) {
+      if (
+        lower(r.owner.login) !== lower(org) ||
+        !safeName.test(r.name) ||
+        !safeBranch.test(r.default_branch) ||
+        r.disabled
+      )
+        continue;
+      if (!token && r.private !== false) continue;
+      result.push({
+        name: r.name,
+        full: r.full_name,
+        base: r.default_branch,
+        private: r.private !== false,
+        archived: r.archived,
+      });
+    }
+    if (entries.length < 100) break;
+  }
+  if (!result.length) throw new Error('repository list');
+  return result;
+}
+
+export function selectRepo(entries, org, text, pinned, profiles) {
+  const byName = new Map(entries.map((r) => [lower(r.name), r]));
+  const matches = new Set();
+  const explicit =
+    /\bgithub\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)|(?:^|\s)([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)(?=\s|#|$)/gi;
+  for (const m of text.matchAll(explicit)) {
+    const owner = m[1] ?? m[3],
+      name = (m[2] ?? m[4]).replace(/\.git$/i, '');
+    if (lower(owner) !== lower(org) || !byName.has(lower(name))) throw new Error('unknown repo');
+    matches.add(byName.get(lower(name)));
+  }
+  const tokens = new Set((lower(text).match(/[a-z0-9_.-]+/g) ?? []).map((s) => s.replace(/\.$/, '')));
+  for (const r of entries) {
+    if (tokens.has(lower(r.name))) matches.add(r);
+    for (const alias of profiles[r.full]?.aliases ?? []) {
+      if (tokens.has(lower(alias)) || (/[가-힣]/.test(alias) && text.includes(alias))) matches.add(r);
+    }
+  }
+  if (matches.size > 1) throw new Error('multiple repos');
+  const chosen = [...matches][0];
+  if (!pinned) return chosen;
+  const saved = entries.find((r) => r.full === pinned);
+  if (!saved) throw new Error('unknown repo');
+  if (chosen && chosen !== saved) throw new Error('different repo');
+  return saved;
+}
+
+export function registry(env, models, load = discover) {
+  if (!env.TASK_ORG || !safeName.test(env.TASK_ORG)) throw new Error('invalid org');
+  const profiles = JSON.parse(env.TASK_REPOSITORIES || '{}');
+  let cache,
+    pending,
+    expires = 0;
+  async function list() {
+    if (Date.now() < expires) return cache;
+    pending ??= load(env)
+      .then((entries) => {
+        cache = entries;
+        expires = Date.now() + discoveryTTL;
+        return entries;
+      })
+      .finally(() => {
+        pending = null;
+      });
+    return pending;
+  }
+  async function select(text, task, event) {
+    const pinned = task?.repo || (task?.incident ? env.INCIDENT_REPOSITORY : null);
+    if (task?.incident && !pinned) throw new Error('unknown repo');
+    const selected = selectRepo(await list(), env.TASK_ORG, text, pinned, profiles);
+    if (selected?.private && !event.privateThread) throw new Error('private repo');
+    return selected?.full;
+  }
+  async function target(repo) {
+    const item = (await list()).find((r) => r.full === repo);
+    if (!item) throw new Error('unknown repo');
+    const cfg = profiles[repo] ?? {};
+    const base = cfg.base ?? item.base;
+    if (!safeBranch.test(base)) throw new Error('invalid base');
+    const options = {
+      ...env,
+      TASK_REPOSITORY: repo,
+      TASK_BASE: base,
+      TASK_PATHS:
+        cfg.paths?.join(',') ??
+        'src/,apps/,shared/,test/,tests/,web/,bot/,features/,entities/,widgets/,docs/',
+      TASK_MIRROR: cfg.mirror,
+      TASK_TEST_IMAGE: cfg.image,
+    };
+    const git = await github(options);
+    const verify = item.archived ? null : dockerVerifier(options);
+    const publishEnabled = !!(
+      verify &&
+      env.GITHUB_APP_ID &&
+      env.PUBLISH_DRAFT === 'true' &&
+      cfg.publish === true
+    );
+    return { git, verify, publishEnabled };
+  }
+  async function work(job) {
+    const options = job.task.repo ? await target(job.task.repo) : {};
+    return createWorker({ models, ...options })(job);
+  }
+  return { list, select, target, work };
+}

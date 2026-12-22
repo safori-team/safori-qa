@@ -11,7 +11,7 @@ function valid(secret, signature, raw, stamp) {
   return timingSafeEqual(hmac.update(raw).digest(), Buffer.from(signature, 'hex'));
 }
 
-function normalize(source, data, env) {
+export function normalize(source, data, env) {
   const event = data.data?.event;
   const tags = Array.isArray(event?.tags) ? Object.fromEntries(event.tags) : event?.tags;
   const entries = source === 'sentry' ? [{ labels: tags, id: event?.event_id }] : data.alerts;
@@ -47,7 +47,10 @@ export async function evidence(alert, env) {
   const result = { route: alert.route, level: alert.level, source: alert.source };
   if (!alert.trace || !env.LOKI_URL) return result;
   const url = new URL(env.LOKI_URL);
-  url.searchParams.set('query', env.LOKI_SELECTOR + ' |= "' + alert.trace + '"');
+  if (!/^[a-f0-9]{32}$/.test(alert.trace)) return result;
+  const filter =
+    env.LOKI_TRACE_LABEL === 'true' ? ' | trace_id="' + alert.trace + '"' : ' |= "' + alert.trace + '"';
+  url.searchParams.set('query', env.LOKI_SELECTOR + filter);
   url.searchParams.set('limit', '10');
   url.searchParams.set('since', '10m');
   const response = await fetch(url, {
@@ -65,8 +68,17 @@ export async function evidence(alert, env) {
       try {
         log = JSON.parse(line);
       } catch {
-        continue;
+        log = {};
       }
+      if (!log || typeof log !== 'object') continue;
+      const route = stream.http_route;
+      const mapped = route && JSON.parse(env.ALERT_ROUTES ?? '{}')[route];
+      log = {
+        trace_id: log.trace_id ?? stream.trace_id,
+        route: log.route ?? mapped,
+        status: log.status ?? stream.http_response_status_code ?? stream.http_status_code,
+        stacktrace: log.stacktrace ?? stream.exception_stacktrace,
+      };
       if (log.trace_id !== alert.trace || log.route !== alert.route || !/^5\d\d$/.test(log.status)) continue;
       const frame = /\bat (com\.safori\.[\w.$]+\(\w+\.java:\d+\))/.exec(log.stacktrace)?.[1];
       if (frame) return { ...result, sha: stream.service_version, frame };
@@ -98,6 +110,7 @@ export function createAlerts({ env, store, discord, tasks, collect = evidence })
         version: 0,
         history: [],
         state: 'ready',
+        repo: env.INCIDENT_REPOSITORY,
         incident: { ack: false, evidence: {} },
       };
       store.save(task);

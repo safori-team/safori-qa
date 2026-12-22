@@ -138,3 +138,32 @@ test('외부 점검은 3회 실패 시 별도 호출, 20회 성공 후 복구를
     ['bot', 'resolved'],
   ]);
 });
+
+test('Loki의 OTel 속성에서 동일 요청만 확인하고 배포 SHA가 없으면 중단한다', async (t) => {
+  const trace = 'd'.repeat(32),
+    sha = 'c'.repeat(40);
+  const env = {
+    ALERT_ENV: 'alpha',
+    ALERT_ROUTES: '{"/weekly":"week"}',
+    LOKI_TRACE_LABEL: 'true',
+    LOKI_SELECTOR: '{service_name="server"}',
+    LOKI_URL: 'https://test.invalid/query',
+  };
+  const stream = {
+    trace_id: trace,
+    deployment_environment: 'alpha',
+    http_route: '/weekly',
+    http_response_status_code: '500',
+    exception_stacktrace: 'at com.safori.Ex.run(Ex.java:100)',
+  };
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.ok(url.searchParams.get('query').includes(' | trace_id="'));
+    return Response.json({ data: { result: [{ stream, values: [['1', 'private non-json']] }] } });
+  });
+  const event = { trace, route: 'week' };
+  assert.equal((await evidence(event, env)).frame, undefined);
+  stream.service_version = sha;
+  assert.equal((await evidence(event, env)).frame, 'com.safori.Ex.run(Ex.java:100)');
+  stream.trace_id = 'a'.repeat(32);
+  assert.equal((await evidence(event, env)).frame, undefined);
+});
