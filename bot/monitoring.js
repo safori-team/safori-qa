@@ -27,7 +27,7 @@ export function grafanaAlert(item, env) {
   return normalize('grafana', { alerts: [{ ...item, labels }] }, env)[0];
 }
 
-function grafanaOrigin(env) {
+export function grafanaOrigin(env) {
   const host = new URL(env.GRAFANA_URL);
   if (
     host.protocol !== 'https:' ||

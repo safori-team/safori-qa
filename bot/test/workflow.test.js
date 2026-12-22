@@ -91,6 +91,7 @@ function fixture(t, responses, options = {}) {
     autoPublish: options.autoPublish ?? true,
     autoFix: options.autoFix ?? false,
     discord: { send: async (_, text) => sent.push(text) },
+    readHttp: options.readHttp,
     readGrafana: async () => {
       calls.push('grafana');
       return 'Grafana 활성 알림 1건';
@@ -165,6 +166,24 @@ test('명시한 두 서비스의 결과를 확보하고 AI가 추가로 경로 �
     f.writes.map((entry) => entry.previous),
     [undefined, 7],
   );
+});
+
+test('등록 사용자가 HTTP 오류와 소스 분석을 함께 요청하면 지정한 기간의 집계와 허용된 코드만 읽는다', async (t) => {
+  const reads = [];
+  const f = fixture(t, [read, 'src/stats.js를 확인했습니다'], {
+    readHttp: async (_, minutes) => {
+      reads.push(minutes);
+      return '5xx 2건 (1.00%)';
+    },
+  });
+  await f.send('demo-server에서 최근 1시간 Grafana HTTP 오류율과 관련 코드 원인을 확인해 줘', {
+    writer: false,
+  });
+  assert.deepEqual(reads, [60]);
+  assert.deepEqual(f.calls, ['snapshot', path]);
+  assert.deepEqual(f.inputs[0].observed, { 'grafana.http': '5xx 2건 (1.00%)' });
+  assert.deepEqual(f.inputs.at(-1).sources, { [path]: source });
+  assert.equal(f.writes.length, 0);
 });
 
 test('AI가 추가 근거를 고를 때 직접 실패한 서비스의 응답과 민감한 파일은 전달하지 않는다', async (t) => {

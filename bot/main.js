@@ -9,6 +9,7 @@ import { registry } from './repositories.js';
 import { github } from './github.js';
 import { dockerVerifier } from './verify.js';
 import { monitoring, configureLoki, grafanaReader, sentryReader } from './monitoring.js';
+import { httpMetricsReader } from './tempo.js';
 import { cloudflareReader } from './cloudflare.js';
 import { createAlerts } from './alerts.js';
 
@@ -85,6 +86,7 @@ const tasks = createTasks({
   repositories,
   readCloudflare: cloudflareReader(env),
   readGrafana: grafanaReader(env),
+  readHttp: httpMetricsReader(env),
   readSentry: sentryReader(env, store),
   openaiLabel: codex ? `Codex · ${codex.model} · ${codex.effort}` : 'OpenAI',
   autoFix: env.AUTO_FIX === 'true',

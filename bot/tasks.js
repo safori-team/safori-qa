@@ -1,5 +1,6 @@
 import { isCloudflareCheck } from './cloudflare.js';
 import { monitoringScope, monitoringTargets } from './monitoring.js';
+import { httpMinutes, httpRequest, normalizeHttpTerms } from './tempo.js';
 import { command, delivery, intent, plan, scrub } from './policy.js';
 
 // Discord 입력 표시는 10초 뒤 사라진다. 중간 안내를 보낸 직후에도 다시 표시한다.
@@ -121,6 +122,7 @@ export function createTasks({
   repositories,
   readCloudflare,
   readGrafana,
+  readHttp,
   readSentry,
   openaiLabel = 'OpenAI',
   autoFix = false,
@@ -219,7 +221,10 @@ export function createTasks({
       if (read) {
         stage = '상태 조회';
         const result = await read(signal);
-        if (!signal.aborted) return reply(result);
+        for (const message of result) {
+          if (signal.aborted) return;
+          await reply(message);
+        }
         return;
       }
       if (event.memberOnly || !job.serial) {
@@ -423,7 +428,11 @@ export function createTasks({
     }
 
     const mentionsRepo = !event.memberOnly && !event.auto && repositories?.mentions?.(text);
-    const request = intent(text, mentionsRepo);
+    const scope = monitoringScope(text);
+    const httpAllowed = readHttp && !scope.excluded.includes('grafana');
+    const http = httpAllowed && httpRequest(text);
+    const phrase = http ? normalizeHttpTerms(text) : text;
+    const request = intent(phrase, mentionsRepo);
     const active = session.primary;
     if (
       !queued &&
@@ -438,18 +447,22 @@ export function createTasks({
       return reply('진행 중인 변경은 검증까지만 진행합니다');
     }
     let read;
-    const scope = monitoringScope(text);
     const permitted = { ...readers };
     for (const name of scope.excluded) delete permitted[name];
+    if (httpAllowed) permitted['grafana.http'] = (signal) => readHttp(signal, httpMinutes(text));
+    const wantsAlerts = (name) => !http || name !== 'grafana' || /알림|알람|alerts?/iu.test(text);
     const requested = /장애|상태|오류|알림|이슈|에러|대조|비교|조회|분석|연관|원인|확인|근거|조사/iu.test(
       text,
     )
-      ? scope.requested
+      ? scope.requested.filter(wantsAlerts)
       : [];
+    if (http) requested.push('grafana.http');
     if (!event.auto) {
-      const checks = monitoringTargets(text)
+      const checks = monitoringTargets(phrase)
+        .filter(wantsAlerts)
         .map((name) => permitted[name])
         .filter(Boolean);
+      if (http) checks.push(permitted['grafana.http']);
       const investigation =
         !event.memberOnly &&
         (mentionsRepo || /원인|대조|연관|교차|근거|비교|수정안|조사|관련\s*코드/iu.test(text));
@@ -464,7 +477,21 @@ export function createTasks({
         checks.push(readCloudflare);
       }
       if (checks.length && request.action === 'answer' && !investigation) {
-        read = async (signal) => (await Promise.all(checks.map((check) => check(signal)))).join('\n\n');
+        read = async (signal) => {
+          const results = await Promise.all(checks.map((check) => check(signal)));
+          const joined = results.join('\n\n');
+          if (joined.length <= 1900) return [joined];
+          const messages = [];
+          for (let text of results) {
+            while (text.length > 1900) {
+              const end = text.lastIndexOf('\n', 1900);
+              messages.push(text.slice(0, end > 0 ? end : 1900));
+              text = text.slice(end > 0 ? end + 1 : 1900);
+            }
+            if (text) messages.push(text);
+          }
+          return messages;
+        };
       }
     }
     if (!read && event.memberOnly && request.action !== 'answer')

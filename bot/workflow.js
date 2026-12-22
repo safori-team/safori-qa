@@ -6,6 +6,10 @@ import { scrub } from './policy.js';
 const monitoring = {
   sentry: ['Sentry 오류 확인', '등록된 프로젝트의 오류 이벤트 또는 봇이 수집한 알림 건수'],
   grafana: ['Grafana 알림 확인', '등록된 환경과 경로의 활성 알림과 심각도'],
+  'grafana.http': [
+    'HTTP 상태 코드와 5xx 비율 확인',
+    'Grafana Tempo에 수집된 서버 요청의 상태 코드별 건수와 5xx 비율',
+  ],
   cloudflare: ['Cloudflare 상태 확인', '운영자가 설정한 공개 호스트와 터널 상태'],
 };
 

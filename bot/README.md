@@ -14,6 +14,8 @@ QA 콘솔의 Lambda 배포 워크플로와 별도로 봇을 배포한다
 | 봇 멘션 뒤에 입력할 내용 | 동작 |
 | --- | --- |
 | `Grafana 분석해 줘` | 등록된 환경과 경로의 활성 알림을 심각도별로 요약 |
+| `최근 24시간 실제 HTTP 오류 확인해 줘` | Grafana Tempo에 수집된 서버 요청의 HTTP 상태 코드별 건수와 5xx 비율을 표시 |
+| `최근 30분 상태 코드별 건수와 5xx 비율 알려 줘` | 요청한 기간으로 집계하고 한국 시각으로 조회 기준 시각을 표시 |
 | `Sentry 오류 확인해 줘` | 읽기 토큰이 있으면 최근 5분의 오류를 요약하고 웹훅만 연결한 경우 최근 24시간 수신 건수를 표시 |
 | `Grafana랑 Sentry 접근 가능해?` | 두 API를 함께 조회하고 서비스별로 결과와 설정 누락 또는 오류를 표시 |
 | `SAFORI-Server 기존 코드 접근 가능해?` | 등록 사용자가 선택한 저장소의 기준 커밋과 조회 가능한 파일 수, 검증과 발행 설정을 확인 |
@@ -110,6 +112,7 @@ DB와 백업의 접근을 제한하며 완료된 작업과 중복 방지 기록,
 | --- | --- |
 | `sentry` | 등록된 오류 이벤트 통계 또는 웹훅 수신 건수 |
 | `grafana` | 등록한 환경과 경로의 활성 알림 요약 |
+| `grafana.http` | 지정한 서비스와 환경에서 수집한 서버 요청의 HTTP 상태 코드별 건수와 5xx 비율 |
 | `cloudflare` | 운영자가 명시적으로 요청한 등록 호스트와 터널의 상태 |
 | `feature.find` | 선택한 커밋의 허용 경로에서 경로명 일부로 검색하고 다음 구간 조회 |
 | `feature.read` | 허용 목록에 있는 텍스트 파일의 내용 조회 |
@@ -222,12 +225,13 @@ TASK_REPOSITORIES='{"example/api":{"aliases":["백엔드"],"base":"develop","pat
 
 지정한 채널과 스레드에서 봇을 멘션하고 단순 상태나 알림 요약을 요청하면 Grafana와 Sentry를 바로 조회한다
 두 서비스를 함께 요청하면 각 API를 동시에 읽고 한쪽이 실패해도 다른 쪽 결과를 표시한다
-조회 범위는 `ALERT_ENVIRONMENTS`와 `ALERT_ROUTES`에 등록한 환경과 경로로 한정한다
+활성 알림과 Sentry 오류 이벤트 조회는 `ALERT_ENVIRONMENTS`와 `ALERT_ROUTES`에 등록한 환경과 경로로 한정한다
 수동 조회로 장애를 생성하거나 복구 처리하지 않는다
 
 | 서비스 | API 조회용 설정 | Discord에 표시하는 내용 |
 | --- | --- | --- |
 | Grafana | `GRAFANA_URL`, `GRAFANA_READ_TOKEN` | 활성 알림을 P1부터 건수순으로 최대 10개 항목까지 표시 |
+| Grafana Tempo | Grafana 설정과 `MONITOR_SERVICE`, `ALERT_ENV`, `ALERT_ENVIRONMENTS` | 서버 요청의 HTTP 상태 코드별 건수와 5xx 비율 |
 | Sentry | `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_READ_TOKEN` | 최근 5분의 [프로젝트 오류 이벤트](https://docs.sentry.io/api/events/list-a-projects-error-events/) 최대 100건에서 HTTP 5xx와 네트워크 오류를 선별하고 건수순으로 최대 10개 항목까지 표시 |
 
 `GRAFANA_SECRET`과 `SENTRY_SECRET`은 수신한 웹훅의 서명을 검사할 때 사용한다
@@ -237,6 +241,22 @@ Sentry 웹훅을 사용하고 `SENTRY_READ_TOKEN`이 비어 있으면 최근 24�
 [Grafana 서비스 계정](https://grafana.com/docs/grafana/latest/administration/service-accounts/)과 [Sentry 내부 통합](https://docs.sentry.io/api/guides/create-auth-token/)의 읽기 토큰을 서버 설정에 넣고 봇을 다시 시작한다
 조회 성공은 해당 API가 응답했다는 뜻이며 대시보드나 원본 로그에 대한 권한은 별도로 확인한다
 Discord에는 경로 별칭과 집계만 보내고 오류 본문이나 사용자 정보, 추적 ID는 보내지 않는다
+
+#### HTTP 상태 집계
+
+지정한 채널과 스레드의 모든 멤버가 실제 봇 멘션으로 조회할 수 있다
+기간은 현재 시각부터 거슬러 1분에서 24시간까지 지정할 수 있고 생략하면 최근 24시간으로 집계한다
+같은 기간을 연이어 요청하면 최대 60초 동안 직전 결과를 사용하고 조회 기준 시각을 KST로 표시한다
+
+[Grafana Tempo의 TraceQL 집계](https://grafana.com/docs/tempo/latest/traceql/metrics-queries/)에는 데이터 소스 목록과 Tempo 쿼리를 읽을 수 있는 서비스 계정이 필요하다
+Tempo 데이터 소스가 여러 개면 `TEMPO_UID`로 하나를 지정한다
+`ALERT_ENV`가 `ALERT_ENVIRONMENTS`에 포함되어야 하며 `MONITOR_SERVICE`와 해당 환경의 모든 서버 경로를 합산한다
+질문으로 서비스나 환경, 집계식을 바꿀 수 없고 원본 URL이나 사용자 정보는 조회 결과에 포함하지 않는다
+
+수집된 서버 요청 중 상태 코드가 확인된 건수를 분모로 하고 500부터 599까지의 건수를 분자로 사용한다
+상태 코드가 없거나 서로 다른 값이 기록된 요청은 제외하고 별도로 건수를 표시한다
+조회가 일부만 끝났거나 상태를 확인한 요청이 없으면 비율을 표시하지 않는다
+추적 수집 범위와 샘플링 설정에 따라 실제 전체 트래픽과 차이가 날 수 있다
 
 운영자 ID와 `ALERT_ENV`, `INCIDENT_REPOSITORY`를 지정해 자동 장애 수신을 구성하면 60초마다 HTTPS로 조회한다
 환경과 경로는 웹훅과 같은 기준으로 선별한다
