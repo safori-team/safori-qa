@@ -188,7 +188,8 @@ client.once(Events.ClientReady, async () => {
 client.on(Events.MessageCreate, async (message) => {
   if (!root) return;
   try {
-    if (message.author?.bot) return await handleSentry(message);
+    if (message.author?.bot || (message.channel.isThread() && message.channel.parentId !== config.channel))
+      return await handleSentry(message);
     await tasks.receive(inbound(message, config));
   } catch {
     console.error('Discord task processing failed');

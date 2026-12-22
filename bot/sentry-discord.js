@@ -1,4 +1,4 @@
-import { scrub } from './policy.js';
+import { inbound, intent, scrub } from './policy.js';
 
 const environments = new Set(['alpha', 'user-dev', 'care-dev', 'development']);
 const productionEnvironments = new Set(['prod', 'production', 'user-prod', 'care-prod']);
@@ -131,6 +131,85 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
   let running = 0;
   const waiting = [];
   const opening = new Map();
+  const conversations = new Map();
+
+  async function acquire() {
+    if (running >= 2) await new Promise((resolve) => waiting.push(resolve));
+    else running++;
+  }
+  function release() {
+    if (waiting.length) waiting.shift()();
+    else running--;
+  }
+  async function followUp(message) {
+    const thread = message.channel;
+    if (!config || !thread?.isThread?.() || thread.type !== 11 || thread.id !== message.channelId) return;
+    const channel = thread.parentId;
+    const production = config.production.has(channel);
+    if (!production && !config.channels.has(channel)) return;
+    const event = inbound(message, { guild: config.guild, channel, users: [], writers: [], operators: [] });
+    if (!event || !store.hasAlert(thread.id) || store.seen('discord:' + event.id)) return;
+    const environment = production ? 'prod' : 'alpha';
+    let context = store.alertChat(thread.id);
+    if (!context) {
+      // 이전 버전에서 만든 스레드는 접수 이력과 Sentry 원문을 함께 검증한다.
+      const original = await thread.fetchStarterMessage();
+      if (original?.id !== thread.id || original.channelId !== channel) return;
+      const parsed = sentryCard(original, config);
+      if (!parsed) return;
+      const { issue, production: scope, ...card } = parsed;
+      const group = store.discordGroup([config.guild, config.host, environment, issue].join(':'));
+      if (group && group.thread !== thread.id) return;
+      context = { channel, environment, card };
+      store.saveAlertChat(thread.id, context);
+    }
+    if (context.channel !== channel || context.environment !== environment) return;
+    const { text, actor } = event;
+    if (!text) return thread.send('이 알림에 대해 궁금한 내용을 멘션과 함께 적어 주세요.');
+    if (text !== scrub(text)) return thread.send('민감한 정보를 지운 뒤 다시 질문해 주세요.');
+    const decision = intent(text);
+    if (decision.write || decision.action === 'review' || decision.action === 'access')
+      return thread.send(
+        '이 스레드에서는 알림 분석과 조치 방법을 안내합니다. 저장소 작업은 작업 채널에서 요청해 주세요.',
+      );
+    const key = thread.id + ':' + actor;
+    const previous = conversations.get(key) ?? Promise.resolve();
+    const job = previous
+      .catch(() => {})
+      .then(async () => {
+        await acquire();
+        try {
+          await thread.sendTyping().catch(() => {});
+          const history = store.alertChat(thread.id, actor) ?? [];
+          const { card, analysis, active, http } = store.alertChat(thread.id);
+          const prompt = [
+            '현재 Sentry 알림 스레드의 후속 질문에 한국어로 답한다. 첫 알림과 분석 결과 및 같은 질문자의 대화를 참고한다.',
+            '지표는 최초 분석 시점 자료이며 새로운 조회나 복구, 변경을 했다고 주장하지 않는다.',
+            '확인된 사실과 추정을 구분하고 구체적인 조치와 검증 방법을 안내한다. 비밀값과 개인정보를 요구하지 않는다.',
+          ].join('\n');
+          const answer = await models.execute(
+            models.select(decision.provider),
+            prompt,
+            { request: text, environment, card, analysis, active, http, history },
+            AbortSignal.timeout(125000),
+          );
+          if (!answer?.trim()) throw new Error('empty analysis');
+          const reply = scrub(answer.trim()).slice(0, 1850);
+          await thread.send(reply);
+          store.saveAlertChat(thread.id, [...history, { request: text, answer: reply }].slice(-4), actor);
+        } catch {
+          await thread.send('답변을 완료하지 못했습니다. 잠시 후 다시 멘션해 주세요.');
+        } finally {
+          release();
+        }
+      });
+    conversations.set(key, job);
+    try {
+      await job;
+    } finally {
+      if (conversations.get(key) === job) conversations.delete(key);
+    }
+  }
 
   async function repeat(message, group, key) {
     // 다른 채널의 원문이나 링크를 옮기지 않고 첫 수신 안내의 건수만 갱신한다.
@@ -175,10 +254,12 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
         ' HTTP 응답을 확인하고 있어요',
     );
     store.startDiscordGroup(key, message.channelId, thread.id, receipt?.id);
+    store.saveAlertChat(thread.id, { channel: message.channelId, environment, card });
     return thread;
   }
 
   return async (message) => {
+    if (!message.author?.bot) return followUp(message);
     const parsed = sentryCard(message, config);
     if (!parsed) return;
     const { issue, production, ...card } = parsed;
@@ -213,8 +294,7 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
       if (busy) {
         await thread.send(detail + '\n앞선 알림 분석이 끝나면 자동으로 이어서 확인할게요');
       }
-      if (running >= 2) await new Promise((resolve) => waiting.push(resolve));
-      else running++;
+      await acquire();
       let result;
       try {
         await thread.send(
@@ -233,10 +313,17 @@ export function sentryDiscord({ config, store, models, readGrafana, readHttp, pr
         if (!answer?.trim()) throw new Error('empty analysis');
         result = '분석 완료\n' + scrub(answer.trim()).slice(0, 1650);
       } finally {
-        if (waiting.length) waiting.shift()();
-        else running--;
+        release();
       }
       await thread.send(result);
+      store.saveAlertChat(thread.id, {
+        channel: message.channelId,
+        environment,
+        card,
+        active,
+        http,
+        analysis: result,
+      });
     } catch {
       await thread.send(
         '분석 보류 · 지표 또는 모델 응답을 확인하지 못했어요\n원본 이슈에서 오류 발생 시각과 재현 조건을 확인해 주세요',

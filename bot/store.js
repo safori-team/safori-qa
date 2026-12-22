@@ -15,6 +15,9 @@ export function openStore(path) {
     CREATE TABLE IF NOT EXISTS discord_alert_groups(
       key TEXT PRIMARY KEY, channel TEXT, thread TEXT, receipt TEXT, total INTEGER, updated INTEGER
     );
+    CREATE TABLE IF NOT EXISTS alert_chats(
+      thread TEXT, actor TEXT, body TEXT, updated INTEGER, PRIMARY KEY(thread,actor)
+    );
   `);
   // 중간에 종료된 작업을 재발행하지 않는다. 발행 확인은 다음 요청에서 수행한다.
   db.exec(`UPDATE tasks SET body=json_set(body,'$.state','handoff','$.reason','재시작 후 확인 필요')
@@ -35,6 +38,21 @@ export function openStore(path) {
         .prepare("SELECT count(*) AS total FROM events WHERE id GLOB 'sentry-discord:*' AND received >= ?")
         .get(since).total,
     discordGroup: (key) => db.prepare('SELECT * FROM discord_alert_groups WHERE key=?').get(key),
+    hasAlert: (thread) => !!db.prepare('SELECT 1 FROM events WHERE id=?').get('sentry-discord:' + thread),
+    alertChat(thread, actor = '') {
+      return JSON.parse(
+        db.prepare('SELECT body FROM alert_chats WHERE thread=? AND actor=?').get(thread, actor)?.body ??
+          'null',
+      );
+    },
+    saveAlertChat(thread, body, actor = '') {
+      db.prepare('INSERT OR REPLACE INTO alert_chats VALUES (?,?,?,?)').run(
+        thread,
+        actor,
+        JSON.stringify(body),
+        Date.now(),
+      );
+    },
     startDiscordGroup(key, channel, thread, receipt) {
       db.prepare('INSERT OR REPLACE INTO discord_alert_groups VALUES (?,?,?,?,1,?)').run(
         key,
@@ -81,6 +99,7 @@ export function openStore(path) {
         ['events', 'received'],
         ['decisions', 'created'],
         ['discord_alert_groups', 'updated'],
+        ['alert_chats', 'updated'],
         ['tasks', 'updated'],
       ]) {
         db.prepare(

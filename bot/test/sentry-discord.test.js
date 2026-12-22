@@ -341,3 +341,67 @@ test('재시작 후에도 첫 스레드를 유지하고 마지막 알림에서 2
   assert.equal(next.starts.length, 1);
   assert.equal(next.data.length, 1);
 });
+
+function mention(f, content, id, actor = 'u') {
+  const thread = f.threads.get(card.id);
+  return {
+    id,
+    content,
+    author: { id: actor, bot: false },
+    guildId: card.guildId,
+    channelId: thread.id,
+    channel: { ...thread, type: 11, isThread: () => true, sendTyping: async () => {} },
+    client: { user: { id: '42' } },
+    mentions: { users: new Map([['42', { id: '42' }]]) },
+  };
+}
+
+test('운영·개발 알림 스레드의 실제 멘션은 분석 결과와 작성자별 대화만 이어받는다', async (t) => {
+  for (const ch of [prod1, c1]) {
+    const f = fixture(t);
+    await f.handle(f.message(ch));
+    const a = mention(f, '<@42> 이 오류는 왜 생겼어?', 'q1');
+    await Promise.all([f.handle(a), f.handle(a), f.handle(mention(f, '<@42> 그 다음은?', 'q2'))]);
+    await f.handle(mention(f, '<@42> 재현 방법은?', 'q3', 'other'));
+    assert.equal(f.data.length, 4);
+    assert.equal(f.data[1].environment, ch === prod1 ? 'prod' : 'alpha');
+    assert.match(f.data[1].analysis, /분석 완료/);
+    assert.equal(f.data[1].card.status, 400);
+    assert.equal(f.data[2].history[0].request, '이 오류는 왜 생겼어?');
+    assert.deepEqual(f.data[3].history, []);
+    assert.doesNotMatch(JSON.stringify(f.data), /raw payload|private@example|issues\/123|do not echo/);
+    assert.equal(f.store.get(card.id), null);
+  }
+});
+test('일반 스레드, 잘못된 채널, 멘션 없는 대화, 민감 정보, 변경 명령은 알림 질문으로 실행하지 않는다', async (t) => {
+  const f = fixture(t);
+  await f.handle(f.message(prod1));
+  const m = mention(f, '<@42> 설명해줘', 'denied');
+  for (const patch of [
+    { guildId: 'other' },
+    { webhookId: 'bad' },
+    { content: '설명해줘' },
+    { channel: { ...m.channel, parentId: c1 } },
+    { channel: { ...m.channel, isThread: () => false } },
+    { channel: { ...m.channel, id: 'unrelated' }, channelId: 'unrelated' },
+  ]) {
+    await f.handle({ ...m, ...patch });
+  }
+  await f.handle(mention(f, '<@42> password=private', 'sensitive'));
+  await f.handle(mention(f, '<@42> 코드 수정해 줘', 'write'));
+  assert.equal(f.data.length, 1);
+  assert.match(f.sent.at(-1), /작업 채널/);
+  assert.doesNotMatch(f.sent.join(' '), /password=private/);
+});
+test('기존 알림 스레드는 과거 수신 기록과 원래 카드가 일치해야 대화할 수 있다', async (t) => {
+  const f = fixture(t);
+  const original = f.message(prod1);
+  f.store.seen('sentry-discord:' + card.id);
+  f.threads.set(card.id, { id: card.id, parentId: prod1, send: async () => {} });
+  const m = mention(f, '<@42> 어떻게 조치해?', 'legacy');
+  m.channel.fetchStarterMessage = async () => original;
+  await f.handle(m);
+  assert.equal(f.data[0].card.status, 400);
+  assert.equal(f.data[0].environment, 'prod');
+  assert.equal(f.starts.length, 0);
+});
