@@ -1,3 +1,5 @@
+import { inspectSentryPR } from './sentry-pr.js';
+
 // 조회만 재시도한다. 응답이 유실된 PR을 다시 만들거나 다른 head의 CI를 보고하지 않는다.
 export const checksEnabled = (env) => (env.SENTRY_REPORT_CHECKS ?? env.REPORT_CHECKS ?? 'true') === 'true';
 
@@ -11,6 +13,15 @@ export async function checkStatus(git, sha, signal) {
     progress = status;
   });
   return 'CI ' + (result || progress?.message || '결과 미확정 · 실행 전이거나 진행 중 또는 일부만 조회됨');
+}
+
+export function withCommit(note, sha) {
+  return note.replace(/^[^\n]*/, (line) => line + ' · ' + sha.slice(0, 8));
+}
+
+// Checks가 끝난 뒤 현재 GitHub PR을 다시 읽어 작업 중 외부에서 바뀐 커밋도 걸러낸다.
+export async function currentPR(git, job, signal) {
+  return inspectSentryPR({ git, repo: job.repo, pr: job.pr, testOnly: job.sentry?.testOnly, signal });
 }
 
 export function sentryReporter({ store, resolveThread, drafts, enabled, allowWatch = true, now = Date.now }) {
@@ -39,7 +50,7 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, allowWat
     if (poll.next > now() || poll.done || !marker) return;
     const thread = await resolveThread(id, job.sentry);
     if (!thread || !current()) return;
-    let git, note, progress;
+    let git, note, progress, live;
     try {
       git = await drafts.target(job.repo);
       if (job.pending) {
@@ -58,7 +69,12 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, allowWat
       const result = await git.checks(marker, signal, (status) => {
         progress = status;
       });
-      if (result) note = 'CI ' + result;
+      if (result || (progress?.active && !poll.progressSent) || poll.attempts >= 16) {
+        live = await currentPR(git, job, signal);
+        if (!live.current && live.sha) note = live.text;
+        else if (!live.current) progress = { message: live.text };
+        else if (result) note = 'CI ' + result;
+      }
     } catch (error) {
       if (/^github 40[13]$/.test(error.message))
         note = job.pending
@@ -81,9 +97,11 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, allowWat
     if (progress) poll.note = 'CI ' + progress.message;
     if (task.poll?.sha === marker && task.poll.progressSent) poll.progressSent = true;
     if (note || (progress?.active && !poll.progressSent)) {
-      await thread.send(
-        (note || poll.note) + ' · ' + marker.slice(0, 8) + (job.pending ? '' : ' · ' + job.pr.url),
-      );
+      const report =
+        live && !live.current
+          ? note || poll.note
+          : withCommit(note || poll.note, marker) + (job.pending ? '' : '\n' + (live?.text ?? job.pr.url));
+      await thread.send(report.slice(0, 1950));
       const latest = current();
       if (!latest) return;
       latest.poll = note ? { ...poll, done: true, note } : { ...poll, progressSent: true };

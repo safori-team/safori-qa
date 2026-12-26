@@ -99,6 +99,44 @@ function appStack(exceptions) {
     .slice(-4);
 }
 
+// 로그인 요청의 기록 유무만 남긴다. 마스킹된 입력값도 원문을 읽거나 복사하지 않는다.
+export function loginEvidence(event, details) {
+  if (details?.method !== 'POST' || details.path !== '/v1/api/auth/sign-in' || details.status !== '400')
+    return;
+  const api = event?.contexts?.api;
+  const proof = {};
+  const body = api?.requestBody;
+  if (body && typeof body === 'object' && !Array.isArray(body))
+    proof.bothFields = Object.hasOwn(body, 'username') && Object.hasOwn(body, 'password');
+  // 절대 URL이 baseURL을 덮어쓸 수 있다. 두 값의 출처가 다르면 호스트를 추정하지 않는다.
+  const target = api?.url;
+  if (
+    typeof target === 'string' &&
+    target.length <= 2048 &&
+    !/[\s\\]/u.test(target) &&
+    typeof api.baseURL === 'string' &&
+    /^https:\/\/alpha-api\.safori\.cloud\/?$/i.test(api.baseURL)
+  ) {
+    if (/^\[filtered\]$/i.test(target)) proof.alphaBase = true;
+    else
+      try {
+        const url = new URL(target, api.baseURL);
+        if (
+          !url.username &&
+          !url.password &&
+          url.origin === 'https://alpha-api.safori.cloud' &&
+          url.pathname === details.path
+        )
+          proof.alpha = true;
+      } catch {
+        /* 주소가 모호하면 확인된 사실에서 제외한다. */
+      }
+  }
+  if (event?.release?.commitCount === 0 && !event.release.lastCommit && event.release.deployCount === 0)
+    proof.noReleaseLink = true;
+  return Object.keys(proof).length ? proof : undefined;
+}
+
 export function eventDetails(event, tags, card) {
   const api = event.contexts?.api ?? {};
   const app = event.contexts?.app ?? {};

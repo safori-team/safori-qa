@@ -62,6 +62,11 @@ async function fixture(t, overrides = {}) {
     snapshotBase: base,
     peer,
     checkHead: head,
+    liveHead: head,
+    pullReads: 0,
+    annotations: false,
+    annotationReads: [],
+    recentCount: 3,
     modelCalls: 0,
     serverReads: 0,
   };
@@ -69,10 +74,13 @@ async function fixture(t, overrides = {}) {
     draft: true,
     state: 'open',
     number: 7,
-    html_url: 'https://example.invalid/pull/7',
+    html_url: 'https://github.com/' + repo + '/pull/7',
     user: { type: 'Bot', login: 'safori-bot[bot]' },
     head: { sha: head, ref: 'feat/task-' + origin, repo: { full_name: repo } },
-    base: { ref: 'dev' },
+    base: { ref: 'dev', repo: { full_name: repo } },
+    changed_files: 1,
+    additions: 17,
+    deletions: 0,
   };
   // GitHub 경계만 대체한다. 실제 발행 코드가 검사하는 브랜치, 변경 파일, PR 본문과 CI 커밋을 검증한다.
   async function api(url, signal, method = 'GET', data) {
@@ -91,12 +99,33 @@ async function fixture(t, overrides = {}) {
     }
     if (url.startsWith('/pulls?'))
       return state.unrelatedPR ? [{ ...pr, head: { ...pr.head, sha: base } }] : [pr];
+    if (url === '/pulls/7') {
+      state.pullReads++;
+      return { ...pr, head: { ...pr.head, sha: state.liveHead } };
+    }
     if (url.endsWith('/check-runs?per_page=100')) {
       checks.push(url);
-      return {
-        total_count: 1,
-        check_runs: [{ head_sha: state.checkHead, status: 'completed', conclusion: 'success' }],
-      };
+      const success = { head_sha: state.checkHead, status: 'completed', conclusion: 'success' };
+      if (!state.annotations) return { total_count: 1, check_runs: [success] };
+      const jobs = [160643027079, 160643026674].map((id, index) => ({
+        ...success,
+        id,
+        name: index ? '린트 & 타입체크' : '테스트 실행',
+        app: { slug: 'github-actions' },
+        html_url: 'https://github.com/' + repo + '/actions/runs/123/job/' + id,
+        output: { annotations_count: index ? 1 : 2 },
+      }));
+      return { total_count: jobs.length, check_runs: jobs };
+    }
+    if (
+      state.annotations &&
+      /^\/check-runs\/(160643027079|160643026674)\/annotations\?per_page=100$/.test(url)
+    ) {
+      state.annotationReads.push(url);
+      const rows = [{ annotation_level: 'warning', message: 'private-warning' }];
+      if (url.includes('160643027079'))
+        rows.push({ annotation_level: 'failure', message: 'Process completed with exit code 1.' });
+      return rows;
     }
     throw new Error('Unexpected GitHub request ' + url);
   }
@@ -142,14 +171,16 @@ async function fixture(t, overrides = {}) {
         repo: routes.app,
         login: true,
         mismatch: false,
+        loginProof: { bothFields: true, alpha: true, noReleaseLink: true },
         details: { ...state.details },
         stats: {
+          count: 75,
           recent: {
             end: '2026-12-23T00:00:00Z',
-            count: 3,
-            hourCount: 1,
-            userCount: 2,
-            versions: [{ version: '1.2.3', count: 3 }],
+            count: state.recentCount,
+            hourCount: state.recentCount ? 1 : 0,
+            userCount: state.recentCount ? 2 : 0,
+            versions: state.recentCount ? [{ version: '1.2.3', count: state.recentCount }] : [],
           },
         },
       };
@@ -502,10 +533,109 @@ test('전역 보고가 꺼졌을 때 운영자가 직접 신청한 이번 PR의 
   await f.tick();
   await f.tick();
   assert.match(f.sent.at(-1), /CI 통과.*cccccccc/);
+  assert.equal(f.checks.length, 1);
+  const reads = f.state.pullReads;
   await f.ask('CI 끝나면 알려줘', operator);
   assert.match(f.sent.at(-1), /CI 통과.*cccccccc/);
+  assert.ok(f.state.pullReads > reads);
+  const checked = f.checks.length;
+  await f.tick();
+  assert.equal(f.checks.length, checked);
+  assert.equal(f.writes.length, 4);
+});
+
+test('PR #7의 성공 작업과 실패 주석, E2E 등록 및 로그인 복구 여부를 함께 대조한다', async (t) => {
+  const f = await fixture(t);
+  await f.ask();
+  f.state.annotations = true;
+  await f.ask('PR #7 CI가 성공인데 실패 주석도 있어? E2E랑 로그인 복구도 확인됐어?');
+  const answer = f.sent.at(-1);
+  assert.match(answer, /pull\/7/);
+  assert.match(answer, /성공/);
+  assert.match(answer, /실패 1건/);
+  assert.match(answer, /경고 2건/);
+  assert.match(answer, /Android E2E.*(?:없음|미등록).*미확인/);
+  assert.match(answer, /복구.*(?:미확인|확인.*없|확인.*못)/);
+  assert.match(answer, /회귀 테스트/);
+  assert.match(answer, /actions\/runs\/123\/job\/160643027079/);
+  assert.doesNotMatch(answer, /private-warning|Process completed|hidden@/);
+  assert.equal(f.state.annotationReads.length, 2);
+  assert.ok(f.state.pullReads > 0);
+  assert.equal(f.writes.length, 4);
+  assert.equal(f.state.modelCalls, 0);
+});
+
+test('다른 PR 번호를 물으면 연결된 PR의 검사 결과를 대신 사용하지 않는다', async (t) => {
+  const f = await fixture(t);
+  await f.ask();
+  await f.ask('PR #8 CI 결과는?');
+  assert.match(f.sent.at(-1), /연결된 PR|다른 PR/);
+  assert.doesNotMatch(f.sent.at(-1), /CI 통과|pull\/8/);
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.writes.length, 4);
+  assert.equal(f.state.modelCalls, 0);
+});
+
+test('자동 보고 직전에 원격 PR의 커밋이 바뀌면 이전 결과를 숨기고 추적을 종료한다', async (t) => {
+  const f = await fixture(t);
+  await f.ask();
+  f.state.liveHead = 'd'.repeat(40);
+  f.state.annotations = true;
+  await f.tick();
+  assert.match(f.sent.at(-1), /dddddddd/);
+  assert.match(f.sent.at(-1), /커밋.*(?:변경|바뀌|달라)/);
+  assert.doesNotMatch(f.sent.at(-1), /CI 통과|작업 .*성공|실패 주석|actions\/runs/);
+  assert.equal(f.store.get(origin).poll.done, true);
+  await f.tick();
   assert.equal(f.checks.length, 1);
   assert.equal(f.writes.length, 4);
+});
+
+test('조회·구독 중 실제 PR의 커밋이 바뀌면 완료된 이전 CI 결과와 주석을 재사용하지 않는다', async (t) => {
+  const f = await fixture(t);
+  await f.ask();
+  await f.tick();
+  assert.equal(f.store.get(origin).poll.done, true);
+  f.state.liveHead = 'd'.repeat(40);
+  f.state.annotations = true;
+  for (const text of ['CI 끝나면 알려줘', 'PR #7 CI 결과는?']) {
+    await f.ask(text);
+    assert.match(f.sent.at(-1), /커밋.*(?:변경|바뀌|달라)/);
+    assert.match(f.sent.at(-1), /dddddddd/);
+    assert.doesNotMatch(f.sent.at(-1), /CI 통과|작업 .*성공|실패 주석|actions\/runs/);
+  }
+  assert.equal(f.store.get(origin).pr.sha, head);
+  assert.equal(f.writes.length, 4);
+  assert.equal(f.state.modelCalls, 0);
+});
+
+test('누적 75건의 원인과 최근 0건의 복구 여부를 각각 확인한 범위에서 답한다', async (t) => {
+  const f = await fixture(t);
+  f.state.recentCount = 0;
+  await f.ask('75건이 전부 4052였어? 최근 0건이면 복구된 거야?');
+  const answer = f.sent.at(-1);
+  assert.match(answer, /75건/);
+  assert.match(answer, /4052/);
+  assert.match(answer, /다른.*코드|(?:전부|전체).*(?:없|못|미확인|확인되지)|해당 코드만|단정|누적.*아닙/);
+  assert.match(answer, /0건/);
+  assert.match(answer, /복구.*(?:미확인|판단.*없|단정.*없|확인.*못|확인.*없)/);
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.state.modelCalls, 0);
+});
+
+test('로그인 오타와 비밀번호 오류를 실제 요청 필드·환경 근거로 구분하고 값은 공개하지 않는다', async (t) => {
+  const f = await fixture(t);
+  await f.ask('아이디 오타인지 비밀번호 불일치인지 구분돼? 실제 요청 필드랑 알파 서버도 확인했어?');
+  const answer = f.sent.at(-1);
+  assert.match(answer, /4052/);
+  assert.match(answer, /4053/);
+  assert.match(answer, /오타/);
+  assert.match(answer, /미등록|등록되지|계정이 없/);
+  assert.match(answer, /필드.*(?:모두|기록|확인)|username.*password/i);
+  assert.match(answer, /알파 서버|alpha 서버/i);
+  assert.doesNotMatch(answer, /hidden@|private-login|password\s*[:=]/i);
+  assert.equal(f.state.modelCalls, 0);
+  assert.equal(f.writes.length, 0);
 });
 
 test('Sentry 자동 보고를 명시적으로 끄면 구독 요청은 일회성 조회만 하고 이전 구독도 중단한다', async (t) => {
@@ -519,4 +649,28 @@ test('Sentry 자동 보고를 명시적으로 끄면 구독 요청은 일회성 
   f.store.save(task);
   await f.tick();
   assert.equal(f.checks.length, 1);
+});
+
+test('실제 배포본 확인 한계와 재현 질문을 분리하고 다른 모니터링 질문을 가로채지 않는다', async (t) => {
+  const f = await fixture(t);
+  await f.ask('앱에서 배포된 빌드도 확인했어?');
+  assert.match(f.sent.at(-1), /빌드.*커밋과 배포 기록.*미확인/);
+  assert.doesNotMatch(f.sent.at(-1), /누적|GitHub/);
+  await f.ask('그럼 어떻게 재현하면 돼?');
+  assert.match(f.sent.at(-1), /정상 로그인.*4052.*4053/);
+  assert.doesNotMatch(f.sent.at(-1), /누적|배포 기록/);
+  assert.equal(f.state.modelCalls, 0);
+  await f.ask('Grafana에 최근 서버 요청이 몇 건 있었어?');
+  assert.equal(f.state.modelCalls, 1);
+  assert.equal(f.writes.length, 0);
+});
+
+test('복구 질문에서는 PR의 범위를 설명하고 Sentry를 제외하라는 요청을 지킨다', async (t) => {
+  const f = await fixture(t);
+  await f.ask();
+  const reads = f.events.length;
+  await f.ask('Sentry 빼고 이 PR로 로그인 버그를 고친 거야?');
+  assert.match(f.sent.at(-1), /테스트만.*인증 동작.*복구 여부는 미확인/);
+  assert.equal(f.events.length, reads);
+  assert.equal(f.writes.length, 4);
 });

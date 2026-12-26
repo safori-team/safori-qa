@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { eventDetails } from '../sentry-details.js';
+import { eventDetails, loginEvidence } from '../sentry-details.js';
 
 const created = '2026-12-22T23:25:12.123456Z';
 
@@ -226,4 +226,80 @@ test('서버 응답 컨텍스트는 상태만 관측하고 쿠키와 본문은 �
   assert.equal(result.details.status, '404');
   assert.equal(result.details.path, '/v1/api/operator/organizations/:id');
   assert.doesNotMatch(JSON.stringify(result), /secret/);
+});
+
+const login = { method: 'POST', path: '/v1/api/auth/sign-in', status: '400', code: '4052' };
+const alpha = 'https://alpha-api.safori.cloud';
+const unlinked = { commitCount: 0, lastCommit: null, deployCount: 0 };
+
+test('로그인 증거에는 요청 필드의 존재만 남기고 값·심볼·원문은 읽거나 반환하지 않는다', () => {
+  let reads = 0;
+  const requestBody = { [Symbol('private')]: 'private' };
+  for (const field of ['username', 'password', 'token']) {
+    Object.defineProperty(requestBody, field, {
+      enumerable: true,
+      get() {
+        reads++;
+        throw new Error('private');
+      },
+    });
+  }
+  const api = { requestBody, url: login.path + '?token=private', baseURL: alpha, responseBody: 'private' };
+  const event = { contexts: { api }, release: { ...unlinked, version: 'private' }, user: 'private' };
+  const proof = loginEvidence(event, login);
+  assert.equal(reads, 0);
+  assert.deepEqual(proof, { bothFields: true, alpha: true, noReleaseLink: true });
+  assert.deepEqual(Reflect.ownKeys(proof).sort(), ['alpha', 'bothFields', 'noReleaseLink']);
+  assert.doesNotMatch(JSON.stringify(proof), /private|username|password|token|safori/i);
+});
+
+test('직접 기록된 필드가 일부 없는 경우와 요청 본문을 확인할 수 없는 경우를 구분한다', () => {
+  const extract = (requestBody) => loginEvidence({ contexts: { api: { requestBody } } }, login);
+  const inherited = Object.assign(Object.create({ password: 'private' }), { username: 'private' });
+  for (const body of [{}, { password: 'private' }, inherited, { [Symbol('username')]: 'private' }])
+    assert.deepEqual(extract(body), { bothFields: false });
+  for (const body of [undefined, null, [], '{"username":"private","password":"private"}'])
+    assert.equal(extract(body), undefined);
+});
+
+test('로그인 API 주소와 기준 호스트가 함께 일치할 때만 alpha로 확인한다', () => {
+  const extract = (baseURL, url) => loginEvidence({ contexts: { api: { baseURL, url } } }, login);
+  assert.deepEqual(extract(alpha + '/', alpha + login.path), { alpha: true });
+  assert.deepEqual(extract(alpha, '[Filtered]'), { alphaBase: true });
+  assert.equal(extract('https://other.invalid', '[Filtered]'), undefined);
+  for (const [baseURL, url] of [
+    [undefined, alpha + login.path],
+    ['https://other.invalid', alpha + login.path],
+    [alpha, 'https://other.invalid' + login.path],
+    [alpha, '//other.invalid' + login.path],
+    [alpha, 'https://private:private@alpha-api.safori.cloud' + login.path],
+    [alpha, alpha + '.other.invalid' + login.path],
+    [alpha, alpha + ':8443' + login.path],
+    [alpha, '/v1/api/auth/sign-up'],
+    [alpha, 'https://[invalid'],
+  ])
+    assert.equal(extract(baseURL, url), undefined);
+});
+
+test('릴리스의 커밋·배포가 명시적으로 0건일 때만 연결 정보 부재를 표시한다', () => {
+  assert.deepEqual(loginEvidence({ release: unlinked }, login), { noReleaseLink: true });
+  for (const release of [
+    undefined,
+    { commitCount: 0 },
+    { deployCount: 0 },
+    { ...unlinked, commitCount: 1 },
+    { ...unlinked, deployCount: 1 },
+    { ...unlinked, lastCommit: { id: 'private' } },
+  ])
+    assert.equal(loginEvidence({ release }, login), undefined);
+});
+
+test('다른 경로·메서드·HTTP 상태에서는 로그인 증거를 만들지 않는다', () => {
+  const event = {
+    contexts: { api: { url: login.path, baseURL: alpha, requestBody: {} } },
+    release: unlinked,
+  };
+  for (const change of [{ path: '/auth/sign-in' }, { method: 'GET' }, { status: '401' }])
+    assert.equal(loginEvidence(event, { ...login, ...change }), undefined);
+  assert.equal(loginEvidence(event, undefined), undefined);
 });

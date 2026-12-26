@@ -459,6 +459,12 @@ const draftEnv = {
   DISCORD_SENTRY_DRAFT_REPOS: '{"app":"org/Front"}',
   SENTRY_ORG: 'example',
 };
+const draftPR = {
+  url: 'https://github.com/org/Front/pull/1',
+  sha: 'b'.repeat(40),
+  number: 1,
+  branch: 'feat/task-source',
+};
 const path = 'shared/stats.ts';
 const change = { path, before: 'rows.length', after: 'rows?.length ?? 0' };
 const testEdit = {
@@ -482,15 +488,24 @@ function draftFixture(t, options = {}) {
     publish: async (task, snapshot, changes, artifact, signal, checkpoint) => {
       calls.push('publish');
       options.onPublish?.(store.get(task.thread));
-      checkpoint({ branch: 'feat/task-' + task.thread, sha: 'b' });
+      checkpoint({ branch: 'feat/task-' + task.thread, sha: draftPR.sha });
       writes.push(changes);
       if (options.lost) throw Error('raw body');
-      return { url: 'draft/1', sha: 'b' };
+      return { ...draftPR };
     },
     reconcile: async () => {
       if (options.uncertain) throw Error('publication uncertain');
-      return { url: 'draft/1', sha: 'b' };
+      return { ...draftPR };
     },
+    pullState: async (number) => ({
+      number,
+      html_url: draftPR.url,
+      draft: true,
+      state: 'open',
+      user: { login: 'safori-bot[bot]', type: 'Bot' },
+      head: { sha: draftPR.sha, ref: draftPR.branch, repo: { full_name: 'org/Front' } },
+      base: { ref: 'dev' },
+    }),
     checks: async (sha) => options.checks?.(sha) ?? null,
   };
   const models = {
@@ -611,11 +626,11 @@ test('TestFlight 분석 후 같은 스레드에 Draft PR 하나만 게시하고 
   assert.equal(f.inputs[0].details.code, '4100');
   assert.deepEqual(f.inputs[1].related, [path]);
   assert.match(f.inputs[1].incident.analysis, /첫 분석/);
-  assert.match(f.sent.at(-1), /Draft PR.*draft\/1.*\n.*CI/);
+  assert.match(f.sent.at(-1), /Draft PR.*pull\/1.*\n.*CI/);
   assert.doesNotMatch(f.sent.join(' '), /rows|shared\/|격리 검증 통과|작업 채널/);
-  assert.equal(f.store.get(first.id).pr.sha, 'b');
+  assert.equal(f.store.get(first.id).pr.sha, draftPR.sha);
   await f.handle(mention(f, '<@42> Draft PR 올려줘', 'ask', 'ops'));
-  assert.match(f.sent.at(-1), /draft\/1/);
+  assert.match(f.sent.at(-1), /pull\/1/);
   await f.handle(mention(f, '<@42> 수정해 줘', 'guest'));
   assert.match(f.sent.at(-1), /권한/);
   assert.equal(f.writes.length, 1);
@@ -646,7 +661,7 @@ test('응답 유실 후 운영자가 같은 알림에서 재요청하면 중복 
   await f.handle(mention(f, '<@42> 다시 수정해 줘', 'retry', 'ops'));
   assert.equal(f.writes.length, 1);
   assert.equal(f.store.get(card.id).pending, undefined);
-  assert.match(f.sent.at(-1), /draft\/1/);
+  assert.match(f.sent.at(-1), /pull\/1/);
   assert.doesNotMatch(f.sent.join(' '), /raw body/);
 });
 
@@ -975,7 +990,7 @@ test('PR 응답 유실을 자동 복구하고 같은 커밋 CI를 한 번만 보
   const f = draftFixture(t, {
     lost: true,
     checks: (sha) => {
-      assert.equal(sha, 'b');
+      assert.equal(sha, draftPR.sha);
       return ++n === 1 ? null : '통과';
     },
   });
@@ -1316,13 +1331,13 @@ test('자동 확인이 끝난 불확실한 발행도 상태 질문으로 기존 
   const f = draftFixture(t, options);
   await f.handle(f.message());
   const job = f.store.get(card.id);
-  f.store.save({ ...job, poll: { done: true, sha: 'b' } });
+  f.store.save({ ...job, poll: { done: true, sha: draftPR.sha } });
   await f.handle(mention(f, '<@42> CI 결과 알려줘', 'ci1', 'writer'));
   assert.match(f.sent.at(-1), /발행 여부 미확인.*중복 발행하지/);
-  assert.equal(f.store.get(card.id).pending.sha, 'b');
+  assert.equal(f.store.get(card.id).pending.sha, draftPR.sha);
   options.uncertain = false;
   await f.handle(mention(f, '<@42> PR 상태 알려줘', 'ci2', 'writer'));
-  assert.match(f.sent.at(-1), /draft\/1[\s\S]*CI 통과/);
+  assert.match(f.sent.at(-1), /pull\/1[\s\S]*CI 통과/);
   assert.equal(f.store.get(card.id).pending, undefined);
   assert.equal(f.store.get(card.id).state, 'ready');
   assert.equal(f.writes.length, 1);
@@ -1361,8 +1376,8 @@ test('HTTP 상태가 바뀐 재발은 새로 분석하고 같은 채널의 이�
     await ask('Draft PR 올려줘', 'write');
     assert.match(f.sent.at(-1), /읽기 전용/);
     await ask('CI 결과 확인해줘', 'check');
-    if (channel === c1) assert.match(f.sent.at(-1), /draft\/1[\s\S]*CI 통과/);
-    else assert.doesNotMatch(f.sent.at(-1), /draft\/1|CI 통과/);
+    if (channel === c1) assert.match(f.sent.at(-1), /pull\/1[\s\S]*CI 통과/);
+    else assert.doesNotMatch(f.sent.at(-1), /pull\/1|CI 통과/);
     assert.equal(f.writes.length, 1);
   }
 });

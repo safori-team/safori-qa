@@ -2,6 +2,7 @@ import { frontRepo, serverRepo } from './login-contract.js';
 import { signInRejection, recentEvidenceText } from './sentry-query.js';
 import { planLoginTest } from './sentry-login-test.js';
 import { editFiles } from './work.js';
+import { inspectSentryPR } from './sentry-pr.js';
 
 const testPath = 'apps/user/__tests__/login-fail-reason.test.tsx';
 const reviewedTest = '3e545c6d6f3b0bd8cb079dda65a2854a4921a679';
@@ -13,6 +14,85 @@ export function loginCase(found, card) {
     found.details?.path === '/v1/api/auth/sign-in' &&
     !!signInRejection(found.details)
   );
+}
+
+function requestProof(proof) {
+  return [
+    proof?.bothFields === true
+      ? '최신 요청에 아이디와 비밀번호 필드가 모두 기록됐습니다. 입력값의 유효성은 확인하지 않았습니다.'
+      : proof?.bothFields === false
+        ? '최신 기록에서 두 필드를 모두 찾지 못했습니다. 실제 요청에서 빠졌는지는 미확인입니다.'
+        : '실제 요청의 필드 유무는 미확인입니다.',
+    proof?.alpha
+      ? '요청 URL과 기본 주소가 모두 알파 서버를 가리킵니다.'
+      : proof?.alphaBase
+        ? 'API 기본 주소는 알파 서버입니다. 전체 요청 URL은 가려져 있습니다.'
+        : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function deployment(proof) {
+  return proof?.noReleaseLink
+    ? 'Sentry 릴리스에 연결된 커밋과 배포 기록이 모두 0건입니다. 당시 배포본과 현재 소스의 일치 여부는 미확인입니다.'
+    : '당시 배포본과 현재 소스가 같은지는 확인하지 못했습니다.';
+}
+
+const reproduce =
+  '같은 빌드와 환경에서 등록된 테스트 계정의 정상 로그인, 존재하지 않는 테스트 아이디(4052), 등록 계정의 잘못된 비밀번호(4053)를 비교하세요. 정상 계정도 4052면 계정 등록 환경과 서버 조회 기록을 대조하세요.';
+const impact =
+  /몇\s*(?:건|명|번)|\d+\s*건|집계|누적|건수|전부|모두|영향|재발|복구|해결|고쳐졌|지속|최근|빈도|사용자\s*수/u;
+
+export function wantsImpact(text) {
+  return impact.test(text);
+}
+
+// 이 이슈에서 검증한 질문만 짧게 답한다. 다른 오류나 복합 모니터링 질문은 일반 분석으로 보낸다.
+export function loginAnswer(found, card, text) {
+  if (
+    !loginCase(found, card) ||
+    found.details.code !== '4052' ||
+    /grafana|tempo|그라파나|알림\s*수|디스코드|5xx|트래픽|서버\s*요청\s*수|어제|오늘|주간|일주일|\d+\s*일|(?:수정|개선)\s*방향/iu.test(
+      text,
+    )
+  )
+    return;
+  const stats = found.stats;
+  const lines = [];
+  if (wantsImpact(text)) {
+    if (/누적|전체|전부|모두|몇\s*건|\d+\s*건|건수/u.test(text))
+      lines.push(
+        stats?.count != null
+          ? '이슈 누적 ' +
+              stats.count +
+              '건이 전부 4052라고 단정할 수 없습니다. 같은 환경의 조회 기간만 따로 집계했습니다.'
+          : '이슈 전체에서 4052가 차지하는 비율은 확인되지 않았습니다.',
+      );
+    lines.push(recentEvidenceText(stats) || '기간별 건수를 확인하지 못했습니다.');
+    if (/복구|해결|고쳐졌|재발|지속/u.test(text))
+      lines.push(
+        '복구 판단에는 같은 환경에서 등록된 테스트 계정으로 로그인한 결과와 해당 시간대의 정상 요청 기록이 필요합니다.',
+      );
+  }
+  const cause = /오타|비밀\s*번호|패스워드|미등록|계정\s*조회|아이디|4053|왜\s*4052/u.test(text);
+  if (cause)
+    lines.push(
+      '서버 명세상 로그인 HTTP 400·4052는 비밀번호 비교 전 계정 조회 실패입니다. 비밀번호 불일치는 4053입니다. 아이디 오타와 이 환경의 계정 미등록은 이 기록만으로 구분할 수 없습니다.',
+    );
+  if (cause || /누락|필드|요청\s*(?:값|형식|항목|주소|본문)|파라미터|알파\s*서버|baseurl/iu.test(text))
+    lines.push(requestProof(found.loginProof));
+  if (/배포|릴리스|커밋|빌드|버전/u.test(text)) {
+    const d = found.details;
+    lines.push(
+      [d.version && '앱 ' + d.version, d.build && '빌드 ' + d.build, deployment(found.loginProof)]
+        .filter(Boolean)
+        .join(' · '),
+    );
+  }
+  if (/재현|구분하려면|확인\s*방법|검증\s*방법|어떻게\s*(?:구분|확인|검증)/u.test(text))
+    lines.push(reproduce);
+  if (lines.length) return lines.join('\n');
 }
 
 // 일반 수정 요청, 인용문, 제안만 요청한 경우와 자동 알림에서는 테스트를 발행하지 않는다.
@@ -68,6 +148,7 @@ export async function investigateLogin({
   signal,
   failure,
   previous,
+  previousTestOnly,
   allowTest = true,
   reviewedByOperator = false,
   showChecks = true,
@@ -103,6 +184,15 @@ export async function investigateLogin({
   ]);
   signal.throwIfAborted();
   const app = front?.snapshot.login;
+  const existing =
+    previous &&
+    (await inspectSentryPR({
+      git: front?.git,
+      repo: found.repo,
+      pr: previous,
+      signal,
+      testOnly: previousTestOnly,
+    }));
   const api = server?.snapshot.login;
   const gap = front?.plan?.changes;
   const confirmed = api?.lookup;
@@ -146,6 +236,7 @@ export async function investigateLogin({
     ...heading,
     '',
     '**확인한 근거**',
+    requestProof(found.loginProof),
     app?.fields && api?.fields
       ? '앱과 서버 모두 아이디와 비밀번호를 문자열로 처리하며 필드명이 일치합니다.'
       : '요청 필드와 서버 명세의 일치 여부는 현재 기준에서 확인하지 못했습니다.',
@@ -158,29 +249,30 @@ export async function investigateLogin({
     app?.reporting &&
       '앱은 로그인 400도 Sentry에 보고합니다. 따라서 정상적인 입력 거절도 알림으로 들어올 수 있습니다.',
     '',
-    '**수정 제안**',
-    gap
-      ? '기존 테스트는 제목에 400·401을 적었지만 401만 실행합니다. 400·4052에서도 동일한 안내가 뜨고 계정 정보가 노출되지 않는지 확인하는 테스트를 추가할 수 있습니다.'
-      : front?.plan?.stale
-        ? '테스트 원본이 변경되어 자동 편집을 보류했습니다.'
-        : '추가로 필요한 테스트를 특정하지 못해 변경안을 만들지 않았습니다.',
-    d.code === '4052' &&
-      '인증 로직은 유지합니다. 등록된 테스트 계정으로 재현되면 앱이 접속한 서버와 계정이 등록된 환경부터 대조하세요.',
-    previous?.url
-      ? '기존 Draft PR · ' + previous.url
-      : ready &&
-        allowTest &&
-        (reviewedByOperator
-          ? '15분 안에 “테스트 전용 Draft PR 올려줘”라고 답하면 방금 확인한 테스트만 발행합니다.'
-          : '등록된 작성자는 “테스트 전용 Draft PR 올려줘”로 요청할 수 있습니다. 운영자는 먼저 “수정 제안해줘”로 제안을 확인하세요.') +
-          (showChecks ? ' CI 결과도 이 스레드에 알립니다.' : ''),
+    existing ? '**기존 변경과 검증 방법**' : '**수정 제안**',
+    existing
+      ? '기존 ' + existing.text
+      : gap
+        ? '기존 테스트는 제목에 400·401을 적었지만 401만 실행합니다. 400·4052에서도 동일한 안내가 뜨고 계정 정보가 노출되지 않는지 확인하는 테스트를 추가할 수 있습니다.'
+        : front?.plan?.stale
+          ? '테스트 원본이 변경되어 자동 편집을 보류했습니다.'
+          : '추가로 필요한 테스트를 특정하지 못해 변경안을 만들지 않았습니다.',
+    d.code === '4052' && reproduce,
+    !previous &&
+      ready &&
+      allowTest &&
+      (reviewedByOperator
+        ? '15분 안에 “테스트 전용 Draft PR 올려줘”라고 답하면 방금 확인한 테스트만 발행합니다.'
+        : '등록된 작성자는 “테스트 전용 Draft PR 올려줘”로 요청할 수 있습니다. 운영자는 먼저 “수정 제안해줘”로 제안을 확인하세요.') +
+        (showChecks ? ' CI 결과도 이 스레드에 알립니다.' : ''),
     ...errors,
     '',
     '기준 커밋 · Front ' +
       shaText(front?.snapshot.sha) +
       ' / Server ' +
       shaText(server?.snapshot.sha) +
-      ' · 실제 배포본과 동일한지는 미확인',
+      '\n' +
+      deployment(found.loginProof),
     changeInfo.length
       ? '관련 파일 마지막 변경 · ' + changeInfo.join(' · ')
       : '관련 파일 변경 이력은 확인하지 못했습니다.',

@@ -76,7 +76,7 @@ function reporter(t, poll, enabled = true) {
     sentry: { issue: '123' },
     state: 'ready',
     repo: env.TASK_REPOSITORY,
-    pr: { number: 12, sha, url: 'https://github.com/org/Front/pull/12' },
+    pr: { number: 12, sha, branch: 'feat/task-' + thread, url: 'https://github.com/org/Front/pull/12' },
     poll,
   };
   store.save(job);
@@ -92,6 +92,16 @@ function reporter(t, poll, enabled = true) {
     drafts: {
       target: () =>
         github(env, async (path) => {
+          if (path === '/pulls/12')
+            return {
+              number: 12,
+              draft: true,
+              state: 'open',
+              html_url: job.pr.url,
+              user: { type: 'Bot', login: 'safori-bot[bot]' },
+              head: { sha, ref: job.pr.branch, repo: { full_name: job.repo } },
+              base: { ref: env.TASK_BASE, repo: { full_name: job.repo } },
+            };
           reads.push(path);
           return typeof response === 'function' ? response() : response;
         }),

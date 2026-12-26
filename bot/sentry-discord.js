@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { loginCase, testDraftRequest } from './sentry-login.js';
+import { loginCase, loginAnswer, wantsImpact, testDraftRequest } from './sentry-login.js';
 import { httpMinutes } from './tempo.js';
 import { monitoringScope } from './monitoring.js';
 import { evidenceText, readFailure, rejectionReport } from './sentry-query.js';
@@ -13,7 +13,7 @@ const isProd = /(?:^|[^a-z])(?:prod(?:uction)?|운영)(?:$|[^a-z])/iu;
 const isDev = /(?:^|[^a-z])(?:alpha|dev(?:elopment)?|개발)(?:$|[^a-z])/iu;
 const groupLifetime = 24 * 60 * 60 * 1000;
 const statusQuestion =
-  /\bci\b|(?:pr|풀\s*리퀘스트)(?:은|는|이|가)?\s*(?:상태|결과|어떻게|왜|링크|올렸|생성됐|생성되|진행|어디)|발행\s*상태|테스트\s*결과/iu;
+  /\b(?:ci|e2e|expo[- ]doctor)\b|(?:pr|풀\s*리퀘스트)(?:은|는|이|가|로|에서)?\s*(?:상태|결과|어떻게|왜|링크|올렸|생성됐|생성되|진행|어디|.{0,28}(?:병합|복구|해결|고쳐졌|고친|바뀐|달라졌|수정됐|수정한|테스트만|변경한))|발행\s*상태|테스트\s*결과/iu;
 
 // TestFlight 알림은 운영 채널에 오지만 앱이 연결하는 서버는 alpha다.
 function alertScope(production, card) {
@@ -220,9 +220,9 @@ export function sentryDiscord({
       !readEvent || !issue || excluded.includes('sentry')
         ? undefined
         : readEvent(issue, card, signal, {
-            recent:
-              !text || /영향|빈도|사용자|횟수|집계|통계|버전|빌드|재발|몇\s*건|최근|발생|얼마나/.test(text),
+            recent: !text || wantsImpact(text) || /사용자|횟수|통계|버전|빌드|발생|얼마나/.test(text),
             incidentWindow: true,
+            matchEvents: true,
           }).catch((error) => {
             reason = readFailure(error);
           }),
@@ -372,12 +372,14 @@ export function sentryDiscord({
       /(?:실제|관련)\s*(?:소스|구현)|원인\s*(?:분석|조사|찾)|코드\s*(?:대조|조사)|교차\s*(?:확인|분석)|재현\s*(?:해|검증)/u.test(
         text,
       );
+    const checking = !decision.write && !decision.noPublish && !proposal && statusQuestion.test(text);
     const suggest =
-      (proposal && !decision.publish) ||
-      (decision.noPublish && (decision.write || /분석|원인|조사|제안|설명|검토|재현/.test(text))) ||
-      (!decision.write &&
-        ((decision.action === 'inspect' && !numericCode) ||
-          (investigation && (event.operator || event.writer))));
+      !checking &&
+      ((proposal && !decision.publish) ||
+        (decision.noPublish && (decision.write || /분석|원인|조사|제안|설명|검토|재현/.test(text))) ||
+        (!decision.write &&
+          ((decision.action === 'inspect' && !numericCode) ||
+            (investigation && (event.operator || event.writer)))));
     const status =
       action === 'status' ||
       (!decision.noPublish &&
@@ -409,6 +411,7 @@ export function sentryDiscord({
         {
           ...event,
           status,
+          requestedPr: decision.pr,
           suggest,
           access: accessQuery,
           skipSentry,
@@ -429,10 +432,21 @@ export function sentryDiscord({
         const group = store.discordGroup(groupKey(environment, issue, card));
         const receipts = group?.thread === thread.id ? group.total : null;
         const { active, http, found, sentry, current } = await observe(issue, card, environment, text);
+        const direct = (event.writer || event.operator) && loginAnswer(found, card, text);
+        if (direct) {
+          await thread.send(direct.slice(0, 1950));
+          const latest = store.alertChat(thread.id, actor) ?? [];
+          store.saveAlertChat(
+            thread.id,
+            [...latest, { request: text, answer: direct.slice(0, 1050) }].slice(-4),
+            actor,
+          );
+          return;
+        }
         const saved = store.get(thread.id);
         const investigationResult =
           saved?.sentry?.issue === issue
-            ? [saved.finding, saved.reason, saved.poll?.note].filter(Boolean).join('\n')
+            ? [saved.finding, saved.reason].filter(Boolean).join('\n')
             : undefined;
         const facts = [
           sentry,

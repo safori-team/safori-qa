@@ -5,8 +5,8 @@ import { errorDefinition, runWorkflow } from './workflow.js';
 import { editFiles } from './work.js';
 import { sentryEvidence, readFailure, evidenceText, rejectionReport } from './sentry-query.js';
 export { sentryEvidence } from './sentry-query.js';
-import { checkStatus, checksEnabled, requestCheckReport } from './sentry-report.js';
-import { investigateLogin, loginCase, testDraftRequest } from './sentry-login.js';
+import { checkStatus, checksEnabled, requestCheckReport, currentPR, withCommit } from './sentry-report.js';
+import { investigateLogin, loginCase, testDraftRequest, loginAnswer, wantsImpact } from './sentry-login.js';
 import { command, scrub } from './policy.js';
 
 const testPath = /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:spec|test)\.|Test\.java$/;
@@ -286,6 +286,10 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     const active = running.get(id);
     if (status) {
       if (active) return send('진행 중 · ' + (saved?.reason ?? '코드 확인'));
+      if (event?.requestedPr && event.requestedPr !== saved?.pr?.number)
+        return send(
+          '요청한 번호가 이 스레드에 연결된 PR과 일치하지 않아 다른 PR의 결과는 표시하지 않았습니다.',
+        );
       // 자동 확인이 만료된 뒤에도 같은 브랜치와 커밋의 기존 PR을 다시 조회할 수 있다.
       if (saved?.pending && saved.state === 'handoff') {
         const signal = AbortSignal.timeout(18000);
@@ -322,27 +326,38 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         saved = latest;
       }
       if (saved?.pr && !saved.pending) {
-        if (watch && saved.state === 'ready' && (checksEnabled(env) || env.SENTRY_REPORT_CHECKS == null)) {
-          if (saved.poll?.sha === saved.pr.sha && saved.poll.done && saved.poll.note)
-            return send(saved.poll.note + ' · ' + saved.pr.sha.slice(0, 8) + ' · ' + saved.pr.url);
-          if (!checksEnabled(env) && saved.sentry.watchSha !== saved.pr.sha) {
-            saved.sentry.watchSha = saved.pr.sha;
-            store.save(saved);
-          }
-          return send(
-            '이 PR의 현재 커밋만 추적합니다. CI 완료 또는 자동 확인 종료 시 알려드립니다. · ' +
-              saved.pr.sha.slice(0, 8) +
-              ' · ' +
-              saved.pr.url,
-          );
-        }
-        let result;
+        const allowed = saved.state === 'ready' && (checksEnabled(env) || env.SENTRY_REPORT_CHECKS == null);
+        const subscribe = watch && allowed && !(saved.poll?.sha === saved.pr.sha && saved.poll.done);
+        let result, live, incident;
         try {
           const signal = AbortSignal.timeout(18000);
           const git = await readAgain(() => target(saved.repo), signal);
-          result = await readAgain(() => checkStatus(git, saved.pr.sha, signal), signal);
+          const impact =
+            !event.skipSentry &&
+            saved.sentry.testOnly &&
+            (event.writer || event.operator) &&
+            wantsImpact(event.text);
+          [result, incident] = await Promise.all([
+            subscribe
+              ? undefined
+              : readAgain(() => checkStatus(git, saved.pr.sha, signal), signal).catch((error) =>
+                  failure(error, 'CI 조회'),
+                ),
+            impact
+              ? lookup(issue, card, AbortSignal.timeout(12000), {
+                  recent: true,
+                  incidentWindow: true,
+                  matchEvents: true,
+                })
+                  .then(
+                    (found) => loginAnswer(found, card, event.text) || '해당 로그인 오류의 재발 여부 미확인',
+                  )
+                  .catch(readFailure)
+              : undefined,
+          ]);
+          live = await currentPR(git, saved, signal);
         } catch (error) {
-          result = failure(error, 'CI 조회');
+          return send(failure(error, 'CI 조회'));
         }
         const latest = store.get(id);
         if (
@@ -352,15 +367,31 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           running.has(id)
         )
           return send('조회 중 작업이 바뀌어 이전 커밋의 CI 결과를 제외했습니다.');
+        if (!live.current) return send(live.text);
+        if (subscribe) {
+          if (latest.poll?.sha === saved.pr.sha && latest.poll.done)
+            return send('자동 확인이 종료됐습니다. “CI 결과 확인해줘”로 최신 상태를 조회할 수 있습니다.');
+          if (!checksEnabled(env) && latest.sentry.watchSha !== saved.pr.sha) {
+            latest.sentry.watchSha = saved.pr.sha;
+            store.save(latest);
+          }
+          return send(
+            '이 PR의 현재 커밋만 추적합니다. CI 완료 또는 자동 확인 종료 시 알려드립니다. · ' +
+              saved.pr.sha.slice(0, 8) +
+              ' · ' +
+              saved.pr.url,
+          );
+        }
         return send(
-          (watch ? 'CI 자동 보고를 신청할 수 없어 현재 결과만 조회했습니다.\n' : '') +
-            'Draft PR · ' +
-            saved.pr.url +
-            '\n' +
-            result +
-            ' · ' +
-            saved.pr.sha.slice(0, 8) +
-            (saved.state === 'ready' ? '' : '\n' + saved.reason),
+          [
+            watch && !allowed && 'CI 자동 보고를 신청할 수 없어 현재 결과만 조회했습니다.',
+            live.text,
+            withCommit(result, saved.pr.sha),
+            incident,
+            saved.state !== 'ready' && saved.reason,
+          ]
+            .filter(Boolean)
+            .join('\n'),
         );
       }
       if (saved?.pending) return send('Draft PR 발행 여부 미확인 · CI 결과도 아직 확인할 수 없습니다.');
@@ -550,7 +581,9 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       }
       save('running', suggest ? '수정 제안 · 저장소 읽기 전용 분석 중' : 'Sentry 이슈와 저장소 확인 중');
       if (!initial || !loginCase(initial, card)) await send(task.reason);
-      const found = initial ?? (await lookup(issue, card, signal, { recent: true, incidentWindow: true }));
+      const found =
+        initial ??
+        (await lookup(issue, card, signal, { recent: true, incidentWindow: true, matchEvents: true }));
       task.signature = signature(found);
       stage = '대상 저장소 확인';
       if (task.repo && task.repo !== found.repo) throw new Error('unknown repo');
@@ -580,6 +613,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           signal,
           failure,
           previous: saved?.pr,
+          previousTestOnly: saved?.sentry?.testOnly,
           allowTest,
           reviewedByOperator,
           showChecks: checksEnabled(env),

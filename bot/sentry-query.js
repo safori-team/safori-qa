@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { eventDetails } from './sentry-details.js';
+import { eventDetails, loginEvidence } from './sentry-details.js';
 
 const readFailures = {
   'sentry auth': 'Sentry 토큰 인증에 실패했습니다 (401).',
@@ -7,6 +7,7 @@ const readFailures = {
   'sentry missing': 'Sentry에서 해당 이슈 또는 환경의 이벤트를 찾지 못했습니다 (404).',
   'sentry rate': 'Sentry 조회 한도에 도달했습니다 (429).',
   'sentry offline': 'Sentry 연결 또는 응답 시간 문제로 상세 조회를 완료하지 못했습니다.',
+  'sentry size': '상세 목록이 2 MiB를 초과했습니다.',
   'unknown repo': 'Sentry 프로젝트와 연결된 허용 저장소를 확인하지 못했습니다.',
   evidence: '이슈·환경·프로젝트·HTTP 상태를 같은 이벤트로 검증하지 못했습니다.',
   inactive: 'Sentry에서 미해결 상태가 아닙니다. 실제 복구 여부는 별도 확인이 필요합니다.',
@@ -17,8 +18,8 @@ export function readFailure(error) {
     : readFailures['sentry offline'];
 }
 
-async function read(url, token, signal, parse = (response) => response.json()) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+async function read(url, token, signal, parse = (response) => response.json(), attempts = 2) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     signal.throwIfAborted();
     try {
       const res = await fetch(url, {
@@ -40,7 +41,7 @@ async function read(url, token, signal, parse = (response) => response.json()) {
       if (Object.hasOwn(readFailures, error.message)) throw error;
       signal.throwIfAborted();
     }
-    if (!attempt) await delay(300, undefined, { signal });
+    if (attempt + 1 < attempts) await delay(300, undefined, { signal });
   }
   throw new Error('sentry offline');
 }
@@ -66,8 +67,96 @@ function appVersion(row) {
   if (typeof version === 'string' && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version)) return version;
 }
 
-// 상세 이벤트와 별개로, 동일 이슈와 환경의 한 페이지를 집계한다. 식별자는 이 함수 밖으로 내보내지 않는다.
-async function recentStats(url, token, signal, matches, latest, until) {
+function eventId(row) {
+  const raw = row?.eventID ?? row?.id;
+  return typeof raw === 'string' && /^[a-f0-9]{32}$/i.test(raw) ? raw.toLowerCase() : undefined;
+}
+
+function eventTime(row) {
+  const date = row?.dateCreated;
+  return typeof date === 'string' && /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(date)
+    ? Date.parse(date)
+    : NaN;
+}
+
+function hasMore(link, length, limit) {
+  const next = link?.split(',').find((part) => /rel="next"/i.test(part));
+  return length > limit || (next ? !/results="false"/i.test(next) : length === limit);
+}
+
+// full 응답은 압축 해제 후 크기를 제한한다. 원문은 처리 중에만 메모리에 둔다.
+async function detailPage(response) {
+  const buffer = Buffer.alloc(2 * 1024 * 1024);
+  let size = 0;
+  for await (const chunk of response.body) {
+    if (size + chunk.byteLength > buffer.length) throw new Error('sentry size');
+    buffer.set(chunk, size);
+    size += chunk.byteLength;
+  }
+  const rows = JSON.parse(buffer.toString('utf8', 0, size));
+  if (!Array.isArray(rows)) throw new Error('evidence');
+  return { rows, partial: hasMore(response.headers.get('link'), rows.length, 10) };
+}
+
+// 최신 이벤트는 비교 기준으로만 사용한다. 다른 이벤트의 누락 필드를 대신 채우지 않는다.
+function compareEvent(row, target) {
+  try {
+    const tags = {};
+    for (const tag of row.tags) {
+      if (!['endpoint', 'http_status'].includes(tag?.key)) continue;
+      if (!['string', 'number'].includes(typeof tag.value)) return;
+      if (Object.hasOwn(tags, tag.key) && tags[tag.key] !== tag.value) return;
+      tags[tag.key] = tag.value;
+    }
+    const { contexts, metadata, title } = row;
+    const { details } = eventDetails({ contexts, metadata, title }, tags, {});
+    if (details.source === 'api-schema') return;
+    const keys = ['method', 'path', 'status', 'code'];
+    if (keys.every((key) => details[key])) return keys.every((key) => details[key] === target[key]);
+  } catch {
+    // 상충하는 근거는 일치·불일치 어느 쪽에도 포함하지 않는다.
+  }
+}
+
+async function matchPage(url, token, signal, matches, period, ids, target) {
+  try {
+    const page = await read(
+      url + '&' + new URLSearchParams({ ...period, per_page: '10', full: 'true' }),
+      token,
+      AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+      detailPage,
+      1,
+    );
+    const results = new Map();
+    let partial = page.partial;
+    for (const row of page.rows.slice(0, 10)) {
+      const id = eventId(row);
+      if (!ids.has(id)) {
+        partial = true;
+        continue;
+      }
+      // 일부 상세 응답은 projectID를 생략한다. 프로젝트를 확인한 목록과 ID·시각으로 대조한다.
+      if (results.has(id) || !matches(row, true) || ids.get(id) !== eventTime(row)) {
+        partial = true;
+        results.set(id, undefined);
+        continue;
+      }
+      results.set(id, compareEvent(row, target));
+    }
+    const values = [...results.values()];
+    const matched = values.filter((v) => v === true).length;
+    const mismatched = values.filter((v) => v === false).length;
+    const unknown = ids.size - matched - mismatched;
+    const { method, path, status, code } = target;
+    return { method, path, status, code, matched, mismatched, unknown, partial: partial || unknown > 0 };
+  } catch (error) {
+    if (signal.reason?.name !== 'TimeoutError') signal.throwIfAborted();
+    return { unavailable: readFailure(error) };
+  }
+}
+
+// 동일 이슈와 환경의 한 페이지를 집계한다. 식별자는 반환하지 않는다.
+async function recentStats(url, token, signal, matches, latest, until, target) {
   const since = until - 86400000;
   const period = { start: new Date(since).toISOString(), end: new Date(until).toISOString() };
   try {
@@ -78,27 +167,21 @@ async function recentStats(url, token, signal, matches, latest, until) {
       async (response) => ({ rows: await response.json(), link: response.headers?.get?.('link') }),
     );
     if (!Array.isArray(rows)) throw new Error('evidence');
-    const next = link?.split(',').find((part) => /rel="next"/i.test(part));
-    const ids = new Set();
+    const ids = new Map();
     const users = new Set();
     const versions = new Map();
-    let partial = rows.length > 100 || (next ? !/results="false"/i.test(next) : rows.length === 100);
+    let partial = hasMore(link, rows.length, 100);
     let hourCount = 0,
       missingUsers = 0,
       missingVersions = 0;
     for (const row of rows.slice(0, 100)) {
-      const time =
-        typeof row?.dateCreated === 'string' &&
-        /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(row.dateCreated)
-          ? Date.parse(row.dateCreated)
-          : NaN;
-      const raw = row?.eventID ?? row?.id;
-      const id = typeof raw === 'string' && /^[a-f0-9]{32}$/i.test(raw) ? raw.toLowerCase() : undefined;
+      const time = eventTime(row);
+      const id = eventId(row);
       if (!Number.isFinite(time) || time < since || time >= until || !matches(row) || !id || ids.has(id)) {
         partial = true;
         continue;
       }
-      ids.add(id);
+      ids.set(id, time);
       if (time >= until - 3600000) hourCount++;
       const user = row.user?.id;
       if (
@@ -112,11 +195,18 @@ async function recentStats(url, token, signal, matches, latest, until) {
       else missingVersions++;
     }
     const last = Date.parse(latest.dateCreated);
-    if (last >= since && last < until && !ids.has(String(latest.eventID ?? latest.id).toLowerCase()))
-      partial = true;
+    if (last >= since && last < until && !ids.has(eventId(latest))) partial = true;
     if (!ids.size && partial) throw new Error('evidence');
+    const extra = {};
+    if (target && ids.size) {
+      extra.eventMatches =
+        partial || ids.size > 10
+          ? { skipped: partial ? '이슈 목록이 부분 표본입니다.' : '이슈 목록이 10건을 초과했습니다.' }
+          : await matchPage(url, token, signal, matches, period, ids, target);
+    }
     return {
       ...period,
+      ...extra,
       count: ids.size,
       hourCount,
       userCount: users.size || null,
@@ -144,7 +234,7 @@ export async function sentryEvidence(
   issue,
   card,
   signal,
-  { recent = false, incidentWindow = false } = {},
+  { recent = false, incidentWindow = false, matchEvents = false } = {},
 ) {
   if (!/^\d+$/.test(issue) || !card.environment) throw new Error('evidence');
   const base =
@@ -173,6 +263,8 @@ export async function sentryEvidence(
   if (String(project) !== String(group.project.id)) throw new Error('evidence');
   const tags = Object.fromEntries(event.tags.filter(Boolean).map(({ key, value }) => [key, value]));
   const result = { repo: routes[slug], ...eventDetails(event, tags, card), ...stats(group) };
+  const loginProof = loginEvidence(event, result.details);
+  if (loginProof) result.loginProof = loginProof;
   if (recent === true) {
     result.stats ??= {};
     const windowAt = (until) =>
@@ -180,9 +272,12 @@ export async function sentryEvidence(
         base + 'events/' + query,
         env.SENTRY_READ_TOKEN,
         signal,
-        (row) => matches(row) && String(row.projectID) === String(group.project.id),
+        (row, detail = false) =>
+          matches(row) &&
+          ((detail && row.projectID == null) || String(row.projectID) === String(group.project.id)),
         event,
         until,
+        matchEvents === true && signInRejection(result.details) ? result.details : undefined,
       );
     const now = Date.now();
     result.stats.recent = await windowAt(now);
@@ -232,6 +327,24 @@ export function rejectionReport(details) {
   ].join('\n');
 }
 
+function matchText(result, count) {
+  if (!result) return '';
+  if (result.skipped) return 'API·코드 일치 건수 미집계 · ' + result.skipped;
+  if (result.unavailable) return 'API·코드 일치 건수 조회 실패 · ' + result.unavailable;
+  return [
+    result.method + ' ' + result.path + ' · HTTP ' + result.status + ' · 코드 ' + result.code,
+    '이슈 ' +
+      count +
+      '건 중 ' +
+      (result.unknown === count ? '일치 여부 미확인' : '일치 ' + result.matched + '건'),
+    result.mismatched && '불일치 ' + result.mismatched + '건',
+    result.unknown && result.unknown !== count && '미확인 ' + result.unknown + '건',
+    result.partial && '부분 표본',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
 function windowText(recent, incident) {
   const date = incident ? new Date(Date.parse(recent.end) - 1).toISOString() : recent.end;
   const label =
@@ -261,7 +374,10 @@ function windowText(recent, incident) {
       '건 · ' +
       users,
     '앱 버전별 · ' + versions.join(' · '),
-  ].join('\n');
+    matchText(recent.eventMatches, recent.count),
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 export function recentEvidenceText(stats) {

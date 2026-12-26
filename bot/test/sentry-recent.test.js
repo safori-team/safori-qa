@@ -35,7 +35,9 @@ function fixture(t, rows, { link, latest = event(1, 15), status = 200 } = {}) {
     if (u.pathname.endsWith('/events/latest/'))
       return Response.json({
         ...latest,
-        contexts: { api: { method: 'POST', url: '/v1/api/auth/sign-in', status: 400, responseCode: 4052 } },
+        contexts: latest.contexts ?? {
+          api: { method: 'POST', url: '/v1/api/auth/sign-in', status: 400, responseCode: 4052 },
+        },
       });
     if (u.pathname.endsWith('/events/') && typeof rows === 'function') return rows(u);
     if (u.pathname.endsWith('/events/'))
@@ -238,5 +240,159 @@ test('현재 구간에 발생이 있거나 최근 목록 검증 실패 시 과�
     const result = await f.read({ recent: true, incidentWindow: true });
     assert.equal(result.stats.incidentWindow, undefined);
     assert.equal(f.urls.length, 3);
+  }
+});
+
+const matchOptions = { recent: true, incidentWindow: true, matchEvents: true };
+function detailed(row, api = {}) {
+  return {
+    ...row,
+    contexts: {
+      api: {
+        method: 'POST',
+        url: 'https://private.invalid/v1/api/auth/sign-in?user=private',
+        status: 400,
+        responseBody: { code: 4052, message: 'private' },
+        requestBody: { password: 'private' },
+        ...api,
+      },
+    },
+  };
+}
+
+test('로그인 외의 이슈는 상세 목록을 요청하지 않는다', async (t) => {
+  const row = event(1, 15);
+  const f = fixture(t, [row], { latest: detailed(row, { url: '/v1/api/auth/sign-up' }) });
+  const result = await f.read(matchOptions);
+  assert.equal(f.urls.length, 3);
+  assert.equal(result.stats.recent.eventMatches, undefined);
+  assert.equal(result.loginProof, undefined);
+});
+
+test('최신 로그인 증거는 원문 없이 전달하고 상세 응답이 비면 일치 0건으로 단정하지 않는다', async (t) => {
+  const row = event(1, 15);
+  const latest = detailed(row, {
+    url: '/v1/api/auth/sign-in',
+    baseURL: 'https://alpha-api.safori.cloud',
+    requestBody: { username: 'private', password: 'private' },
+  });
+  const f = fixture(t, (url) => Response.json(url.searchParams.has('full') ? [] : [row]), { latest });
+  const result = await f.read(matchOptions);
+  assert.deepEqual(result.loginProof, { bothFields: true, alpha: true });
+  assert.match(recentEvidenceText(result.stats), /일치 여부 미확인.*부분 표본/);
+  assert.doesNotMatch(JSON.stringify(result) + evidenceText(result), /private|username|password|일치 0건/);
+});
+
+test('마지막 발생 포함 24시간의 이슈 7건을 각각 상세 대조하고 이슈 누적·최근과 구분한다', async (t) => {
+  const rows = Array.from({ length: 7 }, (_, i) => event(i + 1, 3 * 1440 + i));
+  const f = fixture(
+    t,
+    (url) => {
+      if (Date.parse(url.searchParams.get('end')) === now) return Response.json([]);
+      return Response.json(
+        url.searchParams.has('full')
+          ? rows.map((row) => detailed({ ...row, projectID: undefined })).reverse()
+          : rows,
+      );
+    },
+    { latest: rows[0] },
+  );
+  const result = await f.read(matchOptions);
+  assert.equal(f.urls.length, 5);
+  const url = f.urls.at(-1);
+  assert.equal(url.pathname, f.urls.at(-2).pathname);
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    ...Object.fromEntries(f.urls.at(-2).searchParams),
+    full: 'true',
+    per_page: '10',
+  });
+  assert.equal(result.stats.recent.eventMatches, undefined);
+  assert.deepEqual(result.stats.incidentWindow.eventMatches, {
+    method: 'POST',
+    path: '/v1/api/auth/sign-in',
+    status: '400',
+    code: '4052',
+    matched: 7,
+    mismatched: 0,
+    unknown: 0,
+    partial: false,
+  });
+  const text = evidenceText(result);
+  assert.match(text, /이슈 통계 · 87건/);
+  assert.match(text, /최근 24시간.*0건/);
+  assert.match(text, /POST \/v1\/api\/auth\/sign-in.*HTTP 400.*코드 4052.*이슈 7건 중 일치 7건/);
+  assert.doesNotMatch(JSON.stringify(result) + text, /private|example|000000000000|password|fake/);
+});
+
+test('코드·메서드·경로·상태가 모두 일치해야 하고 누락·상충을 최신 이벤트로 채우지 않는다', async (t) => {
+  const rows = Array.from({ length: 9 }, (_, i) => event(i + 1, 15 + i));
+  const details = [
+    detailed(rows[0], { responseCode: '4052', responseBody: undefined }),
+    detailed(rows[1], { responseBody: { code: '4053' } }),
+    detailed(rows[2], { method: 'GET' }),
+    detailed(rows[3], { url: '/auth/sign-in' }),
+    detailed(rows[4], { status: 401 }),
+    detailed(rows[5], { status: undefined }),
+    detailed(rows[6], { responseBody: undefined }),
+    detailed(rows[7], { responseCode: 4053 }),
+    detailed(rows[8], { method: undefined, url: undefined }),
+  ];
+  const f = fixture(t, (url) => Response.json(url.searchParams.has('full') ? details : rows));
+  const { stats } = await f.read(matchOptions);
+  assert.equal(f.urls.length, 4);
+  assert.match(recentEvidenceText(stats), /이슈 9건 중 일치 1건.*불일치 4건.*미확인 4건.*부분 표본/);
+});
+
+test('상세 대조는 동일한 표본의 고유 이벤트만 사용하며 추가 페이지를 따라가지 않는다', async (t) => {
+  const rows = Array.from({ length: 7 }, (_, i) => event(i + 1, 15 + i));
+  const details = [
+    rows[0],
+    rows[1],
+    rows[1],
+    { ...rows[2], groupID: '124' },
+    { ...rows[3], projectID: '99' },
+    { ...rows[4], tags: [{ key: 'environment', value: 'prod' }] },
+    event(6, 40),
+    event(8, 21),
+  ].map((row) => detailed(row));
+  const f = fixture(t, (url) =>
+    url.searchParams.has('full')
+      ? Response.json(details, {
+          headers: { link: '<https://untrusted.invalid/>; rel="next"; results="true"' },
+        })
+      : Response.json(rows),
+  );
+  const { stats } = await f.read(matchOptions);
+  assert.equal(f.urls.length, 4);
+  assert.match(recentEvidenceText(stats), /이슈 7건 중 일치 1건.*미확인 6건.*부분 표본/);
+});
+
+test('부분 표본 또는 10건을 넘는 이슈는 상세 조회하지 않고 사유를 밝힌다', async (t) => {
+  const rows = Array.from({ length: 11 }, (_, i) => event(i + 1, 15 + i));
+  for (const [sample, reason] of [
+    [rows, /미집계.*10건/],
+    [rows.slice(0, 2).concat(null), /미집계.*부분 표본/],
+  ]) {
+    const f = fixture(t, sample);
+    const { stats } = await f.read(matchOptions);
+    assert.equal(f.urls.length, 3);
+    assert.match(recentEvidenceText(stats), reason);
+  }
+});
+
+test('상세 조회 오류와 본문 크기 초과는 재시도 없이 오류를 표시하고 집계를 보존한다', async (t) => {
+  for (const [response, reason] of [
+    [Response.json('private', { status: 403 }), /403/],
+    [Response.json('private', { status: 503 }), /연결/],
+    [Response.json('private'.repeat(300000)), /2 MiB/],
+    [Response.json({ private: 'private' }), /검증/],
+  ]) {
+    const f = fixture(t, (url) => (url.searchParams.has('full') ? response : Response.json([event(1, 15)])));
+    const { stats } = await f.read(matchOptions);
+    assert.equal(f.urls.length, 4);
+    assert.equal(stats.recent.count, 1);
+    assert.match(stats.recent.eventMatches.unavailable, reason);
+    assert.match(recentEvidenceText(stats), /일치 건수 조회 실패/);
+    assert.doesNotMatch(JSON.stringify(stats) + recentEvidenceText(stats), /private|일치 0건/);
   }
 });

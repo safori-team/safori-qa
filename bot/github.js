@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { scrub } from './policy.js';
 import { loginReview } from './login-contract.js';
+import { checkEvidence } from './check-evidence.js';
 
 const appSlug = 'safori-bot';
 const isBotDraft = (pr) =>
@@ -73,7 +74,11 @@ export async function describePermissions(git, signal) {
 export function githubPermissions(path, method) {
   if (method !== 'GET') return { contents: 'write', pull_requests: 'write' };
   if (path.startsWith('/pulls')) return { pull_requests: 'read' };
-  if (path.endsWith('/check-runs?per_page=100')) return { checks: 'read' };
+  if (
+    path.endsWith('/check-runs?per_page=100') ||
+    /^\/check-runs\/[1-9]\d*\/annotations\?per_page=100$/.test(path)
+  )
+    return { checks: 'read' };
   return { contents: 'read' };
 }
 
@@ -396,7 +401,17 @@ export async function github(env, api, identify) {
       return incomplete('결과 미확인 · 검사 대상 커밋을 확인할 수 없습니다');
     const count = (value) => runs.filter((r) => r.status === 'completed' && r.conclusion === value).length;
     const passed = count('success');
-    if (passed === total) return '통과 · ' + passed + '개 성공';
+    const finish = async (summary) => {
+      const evidence = await checkEvidence({ api, repo, sha, runs, signal, complete: runs.length === total });
+      if (!evidence) return summary;
+      // 작업의 결론과 개별 단계의 오류는 별개다.
+      const headline =
+        passed === total && runs.some((r) => r.app?.slug === 'github-actions')
+          ? '등록 작업 ' + passed + '개 성공'
+          : summary;
+      return headline + '\n' + evidence;
+    };
+    if (passed === total) return finish('통과 · ' + passed + '개 성공');
     const failed = count('failure') + count('timed_out') + count('startup_failure');
     const action = count('action_required');
     const running = runs.filter((r) => r.status === 'in_progress').length;
@@ -420,9 +435,9 @@ export async function github(env, api, identify) {
     if (passed + failed + action + running + waiting + sum < total)
       return incomplete('결과 미확인 · 분류할 수 없는 검사 포함 · ' + detail);
     if (running || waiting) return incomplete('진행 중 · ' + detail, true);
-    if (failed) return '실패 · ' + detail;
-    if (!passed || action || count('cancelled') || count('stale')) return '확인 필요 · ' + detail;
-    return '완료 · ' + detail;
+    if (failed) return finish('실패 · ' + detail);
+    if (!passed || action || count('cancelled') || count('stale')) return finish('확인 필요 · ' + detail);
+    return finish('완료 · ' + detail);
   }
   return {
     repo,
@@ -432,6 +447,7 @@ export async function github(env, api, identify) {
     files,
     recentCommits,
     review,
+    pullState: pull,
     publish,
     reconcile,
     checks,
