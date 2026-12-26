@@ -354,12 +354,13 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     if (!readOnly && event?.noPublish && suggest) {
       if (active?.publishing) return send('이미 발행을 시작했습니다. 완료 후 결과를 이 스레드에 남깁니다.');
       active?.controller.abort();
-      if (!active && !saved?.pending && !saved?.pr)
+      if (!saved?.pending && !saved?.pr)
         store.save({
           ...saved,
+          resumeRead: false,
           thread: id,
           sentry: { issue, channel },
-          version: (saved?.version ?? 0) + 1,
+          version: (saved?.version ?? 0) + (active ? 0 : 1),
           state: 'stopped',
           reason: '읽기 전용 요청으로 자동 발행 중단',
         });
@@ -367,14 +368,15 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     if (action === 'stop' || (event?.noPublish && !suggest)) {
       if (active?.publishing) return send('이미 GitHub 발행을 시작했습니다.');
       active?.controller.abort();
-      if (!active && !saved?.pr && !saved?.pending) {
+      if (!saved?.pr && !saved?.pending) {
         store.save({
           ...saved,
+          resumeRead: false,
           thread: id,
           sentry: { issue, channel },
           state: 'stopped',
           reason: '자동 발행 중단',
-          version: (saved?.version ?? 0) + 1,
+          version: (saved?.version ?? 0) + (active ? 0 : 1),
         });
       }
       return send(
@@ -431,6 +433,8 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     task.retryable = false;
     task.transient = false;
     function save(state, reason) {
+      if (state === 'running') controller.signal.throwIfAborted();
+      task.resumeRead = state === 'running' && !event && !job.publishing && !task.pending && !task.pr;
       task.state = state;
       task.reason = reason;
       if (!suggest) store.save(task);

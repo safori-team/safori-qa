@@ -129,10 +129,9 @@ client.once(Events.ClientReady, async () => {
   store.clean();
   setInterval(() => store.clean(), 86400000).unref();
   if (sentryConfig) {
-    setInterval(
-      () => handleSentry.recheck(client).catch(() => console.error('Sentry recheck failed')),
-      60000,
-    ).unref();
+    const recheck = () => handleSentry.recheck(client).catch(() => console.error('Sentry recheck failed'));
+    recheck();
+    setInterval(recheck, 60000).unref();
   }
   if (drafts && sentryConfig) {
     const tick = sentryReporter({

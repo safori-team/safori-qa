@@ -30,7 +30,7 @@ a{color:#12577f}ol{padding-left:24px}li{margin:8px 0}small{display:block;color:#
 <article><b>Grafana + Tempo</b>활성 알림과 최근 1시간 HTTP 응답을 조회한다.<br>수집 건수가 0이면 5xx 비율을 계산하지 않는다.</article>
 </div>
 <div class="arrow">↓</div>
-<article><b>첫 분석 → 같은 스레드에 요약</b>후속 오류 질문은 지표를 다시 조회한다. 첫 분석에 실패하면 약 2분 뒤, 다시 10분 뒤 확인한다.</article>
+<article><b>첫 분석 → 같은 스레드에 요약</b>첫 분석이 실패하면 약 2분 뒤, 다시 10분 뒤 확인한다. 후속 질문에 맞춰 지표를 다시 조회한다.<br>재시작 시 최근 1시간 내 끊긴 자동 조사를 이어간다. 발행 단계에 진입한 작업은 다시 발행하지 않는다.</article>
 <div class="arrow">↓</div>
 <article class="ok"><b>로그인 거절이면 명세에 따라 즉시 설명</b>POST 로그인 + HTTP 400에서 4052는 계정 조회 실패, 4053은 비밀번호 불일치, 4351은 계정 이용 제한이다.<br>첫 알림은 모델 호출과 발행 없이 마친다. 후속 요청으로 코드 조사를 진행할 수 있다.</article>
 <div class="arrow">↓</div>

@@ -2,6 +2,74 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+// 종료된 프로세스의 자동 조회만 복구한다. 발행을 시작하면 별도의 PR 대조 절차만 허용한다.
+function recoverInterrupted(db, now) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const recent = db
+      .prepare(
+        `
+      SELECT a.thread, a.body AS context, t.body AS task FROM alert_chats a
+      JOIN discord_alert_groups g ON g.thread=a.thread AND g.channel=json_extract(a.body,'$.channel')
+      JOIN events e ON e.id='sentry-discord:' || a.thread
+      LEFT JOIN tasks t ON t.thread=a.thread
+      WHERE a.actor='' AND a.updated>=? AND (t.thread IS NULL OR json_extract(t.body,'$.state')='running')
+    `,
+      )
+      .all(now - 3600000);
+    const schedule = db.prepare("UPDATE alert_chats SET body=? WHERE thread=? AND actor=''");
+    const resume = db.prepare('UPDATE tasks SET body=? WHERE thread=?');
+    for (const row of recent) {
+      const chat = JSON.parse(row.context);
+      if (
+        !chat.startedAt ||
+        !chat.issue ||
+        chat.readOnly ||
+        chat.legacyReview ||
+        chat.failed ||
+        chat.attempt >= 2
+      )
+        continue;
+      if (row.task) {
+        const task = JSON.parse(row.task);
+        if (
+          task.resumeRead !== true ||
+          task.sentry?.issue !== chat.issue ||
+          task.sentry.channel !== chat.channel ||
+          task.pr ||
+          task.pending ||
+          task.version >= 3 ||
+          !chat.analysis
+        )
+          continue;
+        resume.run(
+          JSON.stringify({
+            ...task,
+            state: 'handoff',
+            reason: '재시작 후 자동 조사 대기',
+            resumeRead: false,
+            transient: true,
+            retryable: true,
+          }),
+          row.thread,
+        );
+      } else {
+        if (chat.analysis) continue;
+        chat.failed = true;
+      }
+      delete chat.checkedAt;
+      chat.nextCheck = now;
+      schedule.run(JSON.stringify(chat), row.thread);
+    }
+    db.exec(`UPDATE tasks SET body=json_set(body,'$.state','handoff','$.reason','재시작 후 확인 필요')
+      WHERE json_extract(body,'$.state')='running'`);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 // 단일 Gateway 프로세스, 영속 볼륨 하나. 작업과 결정 기록은 스레드별로 분리한다.
 export function openStore(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -19,9 +87,7 @@ export function openStore(path) {
       thread TEXT, actor TEXT, body TEXT, updated INTEGER, PRIMARY KEY(thread,actor)
     );
   `);
-  // 중간에 종료된 작업을 재발행하지 않는다. 발행 확인은 다음 요청에서 수행한다.
-  db.exec(`UPDATE tasks SET body=json_set(body,'$.state','handoff','$.reason','재시작 후 확인 필요')
-    WHERE json_extract(body,'$.state')='running'`);
+  recoverInterrupted(db, Date.now());
   return {
     seen: (id) => !db.prepare('INSERT OR IGNORE INTO events VALUES (?,?)').run(id, Date.now()).changes,
     get: (thread) =>
@@ -42,6 +108,7 @@ export function openStore(path) {
         .prepare(
           `
       SELECT a.thread FROM alert_chats a
+      JOIN discord_alert_groups g ON g.thread=a.thread AND g.channel=json_extract(a.body,'$.channel')
       LEFT JOIN tasks t ON t.thread=a.thread
       WHERE a.actor='' AND json_extract(a.body,'$.nextCheck')<=?
       AND a.updated>=? AND (

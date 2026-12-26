@@ -481,6 +481,7 @@ function draftFixture(t, options = {}) {
     files: async () => ({ [path]: 'const count = rows => rows.length;' }),
     publish: async (task, snapshot, changes, artifact, signal, checkpoint) => {
       calls.push('publish');
+      options.onPublish?.(store.get(task.thread));
       checkpoint({ branch: 'feat/task-' + task.thread, sha: 'b' });
       writes.push(changes);
       if (options.lost) throw Error('raw body');
@@ -501,6 +502,7 @@ function draftFixture(t, options = {}) {
         if (options.failed) throw Error('failed');
         return '첫 분석';
       }
+      if (options.investigating) await options.investigating();
       if (options.early && !data.sources[path] && !prompt.includes('아직 소스를 확인하지 않았다'))
         return JSON.stringify({ question: '추가 근거가 있나요?' });
       if (!data.sources[path]) return JSON.stringify({ tool: 'feature.read', paths: [path] });
@@ -629,6 +631,37 @@ test('응답 유실 후 운영자가 같은 알림에서 재요청하면 중복 
   assert.equal(f.store.get(card.id).pending, undefined);
   assert.match(f.sent.at(-1), /draft\/1/);
   assert.doesNotMatch(f.sent.join(' '), /raw body/);
+});
+
+test('자동 조회만 복구 대상으로 기록하고 중단을 받거나 발행 단계에 들어가면 즉시 해제한다', async (t) => {
+  for (const stop of [false, true]) {
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    const snapshots = [];
+    const f = draftFixture(t, {
+      investigating: async () => {
+        entered.resolve();
+        await release.promise;
+      },
+      onPublish: (task) => snapshots.push(task),
+    });
+    const job = f.handle(f.message());
+    await entered.promise;
+    assert.equal(f.store.get(card.id).resumeRead, true);
+    if (stop) {
+      await f.handle(mention(f, '<@42> 중단', 'cancel', 'ops'));
+      assert.equal(f.store.get(card.id).state, 'stopped');
+      assert.equal(f.store.get(card.id).resumeRead, false);
+    }
+    release.resolve();
+    await job;
+    assert.equal(f.store.get(card.id).resumeRead, false);
+    assert.deepEqual(
+      snapshots.map((task) => task.resumeRead),
+      stop ? [] : [false],
+    );
+    assert.equal(f.writes.length, stop ? 0 : 1);
+  }
 });
 
 test('이전 버전에서 접수한 스레드도 원문과 그룹을 검증한 뒤 운영자가 같은 곳에서 자동 수정을 요청할 수 있다', async (t) => {
