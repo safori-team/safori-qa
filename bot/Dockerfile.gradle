@@ -1,0 +1,12 @@
+# Build with just the reviewed build.gradle and settings.gradle as the context.
+FROM gradle:8.11.1-jdk17
+USER root
+ENV GRADLE_USER_HOME=/opt/deps HOME=/tmp
+WORKDIR /opt/warm
+COPY build.gradle settings.gradle ./
+RUN printf '\ntasks.register("warm") { doLast { ["compileClasspath","runtimeClasspath","annotationProcessor","testCompileClasspath","testRuntimeClasspath","testAnnotationProcessor","jacocoAgent","jacocoAnt"].each { configurations[it].resolve() } } }\n' >> build.gradle && \
+    gradle --no-daemon --max-workers=2 warm && chmod -R a+rX /opt/deps
+USER 65534:65534
+ENV GRADLE_USER_HOME=/tmp/gradle
+WORKDIR /tmp
+ENTRYPOINT ["sh","-ec","mkdir /tmp/check && cp -R /src/. /tmp/check && cp -R /opt/deps /tmp/gradle && chmod -R u+rwX /tmp/gradle && cd /tmp/check && exec gradle --offline --no-daemon --max-workers=2 test"]
