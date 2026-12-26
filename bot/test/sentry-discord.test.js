@@ -503,6 +503,7 @@ function draftFixture(t, options = {}) {
         return '첫 분석';
       }
       if (options.investigating) await options.investigating();
+      if (data.repo === 'org/Server' && options.serverFiles) return options.peerNote;
       if (options.early && !data.sources[path] && !prompt.includes('아직 소스를 확인하지 않았다'))
         return JSON.stringify({ question: '추가 근거가 있나요?' });
       if (!data.sources[path]) return JSON.stringify({ tool: 'feature.read', paths: [path] });
@@ -562,6 +563,22 @@ function draftFixture(t, options = {}) {
       sentryTarget: async (repo) => {
         if (options.peer && repo === 'org/Server') {
           if (options.peerFailure) throw Error('github 403');
+          if (options.serverFiles) {
+            return {
+              ...git,
+              repo,
+              snapshot: async () => ({
+                sha: 'abcdef01',
+                entries: Object.keys(options.serverFiles).map((path) => ({ path })),
+              }),
+              files: async (_, [file]) => {
+                const body = options.serverFiles[file];
+                if (body instanceof Error) throw body;
+                return { [file]: body };
+              },
+              publish: () => assert.fail(),
+            };
+          }
           let reads = 0;
           return {
             ...git,
@@ -1161,6 +1178,31 @@ test('TestFlight 로그인 거절은 경로와 코드가 일치하면 모델 호
     assert.ok(f.sent.at(-1).includes(reason));
     assert.equal(f.writes.length, 0);
     if (code === '4052') assert.doesNotMatch(f.sent.join(' '), /비밀번호 불일치/);
+  }
+});
+
+test('연관 모델의 응답 복구가 실패해도 실제 4052 정의와 제외한 파일 수만 공개한다', async (t) => {
+  for (const name of ['USER_NOT_FOUND', 'UNRELATED']) {
+    const f = draftFixture(t, {
+      peer: true,
+      details: { method: 'POST', path: '/v1/api/auth/sign-in', status: '400', code: '4052' },
+      serverFiles: {
+        'src/ErrorStatus.java': name + '(BAD_REQUEST, 4052, "private-message")',
+        'src/ApiResponseDto.java': Error('sensitive file'),
+        'src/ExceptionAdvice.java': 'class ExceptionAdvice {}',
+      },
+      peerNote: JSON.stringify({ answer: 'private-response', evidence: [] }),
+    });
+    await f.handle(testFlight(f.message(prod1)));
+    await f.handle(mention(f, '<@42> 실제 코드와 대조해서 수정 제안해줘', 'known', 'writer'));
+    const reply = f.sent.at(-1);
+    assert.equal(f.inputs.filter((input) => input.repo === 'org/Server').length, 2);
+    assert.equal(reply.includes('서버 코드 정의와 명세가 일치'), name === 'USER_NOT_FOUND');
+    assert.match(reply, /민감정보 필터 1개/);
+    assert.match(reply, /모델 응답 형식/);
+    assert.match(reply, /4052 · 로그인 계정 조회 실패/);
+    assert.doesNotMatch(f.sent.join(' '), /\.java|private-|USER_NOT_FOUND|UNRELATED/);
+    assert.equal(f.writes.length, 0);
   }
 });
 

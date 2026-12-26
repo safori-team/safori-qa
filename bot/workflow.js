@@ -16,6 +16,7 @@ const monitoring = {
 
 const maxSteps = 8;
 const maxFiles = 6;
+const commandShape = /"(?:tool|tools|tool_calls?|function_call|command|edits?|patch|changes|publish)"\s*:/i;
 
 function validate(call, fields) {
   if (Object.keys(call).some((key) => key !== 'tool' && !fields.includes(key)))
@@ -63,17 +64,19 @@ function searchTerms(request, repo) {
   return [...words].slice(0, 32);
 }
 
-// 현재 읽은 오류 코드 정의에서 해당 항목의 이름만 사용한다. 다른 코드와 메시지는 검색어에 섞지 않는다.
-function errorTerms(source, code) {
+// 오류 설명이나 원문은 반환하지 않는다.
+export function errorDefinition(source, code) {
   for (const line of source?.split('\n') ?? []) {
-    const match = /^\s*([A-Z_]+)\(\s*[A-Z_]+,\s*(\d+),/.exec(line);
-    if (match && match[2] === code)
-      return match[1]
-        .split('_')
-        .filter((word) => !['NOT', 'FOUND', 'INVALID', 'USER', 'ERROR', 'EXISTS'].includes(word))
-        .join(' ');
+    const match = /^\s*([A-Z_]+)\(\s*([A-Z_]+),\s*(\d+),/.exec(line);
+    if (match && match[3] === code) return { name: match[1], status: match[2] };
   }
-  return '';
+}
+
+function errorTerms(source, code) {
+  return (errorDefinition(source, code)?.name ?? '')
+    .split('_')
+    .filter((word) => !['NOT', 'FOUND', 'INVALID', 'USER', 'ERROR', 'EXISTS'].includes(word))
+    .join(' ');
 }
 
 // 첫 페이지에 없더라도 스택 파일명과 API 경로, 사용자가 언급한 기능을 찾는다.
@@ -137,7 +140,7 @@ function rankCandidates(snapshot, data, definitions) {
 
 function response(text) {
   if (!text?.trim()) throw new Error('empty answer');
-  if (!/^\s*(?:\x60{3}(?:json)?\s*)?\{/.test(text)) return { answer: text };
+  if (!/^\s*(?:\x60{3}(?:json)?\s*)?(?:\{|\[\s*\{)/i.test(text)) return { answer: text };
   const value = parseJson(text);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('model response');
   return value;
@@ -306,6 +309,44 @@ export async function runWorkflow({
     review: '제공된 변경점만 검토하고 문제 위치와 테스트 근거를 설명한다',
     change: '읽은 코드에 근거해 수정 방향과 확인할 테스트만 설명한다',
   }[action];
+
+  function answer(text) {
+    const prefix = snapshot ? git.repo + ' · ' + snapshot.sha.slice(0, 8) + '\n' : '';
+    return { answer: prefix + text, evidence: evidence() };
+  }
+
+  // 조회를 마친 모델이 요약 객체 등 잘못된 형식으로 끝낸 경우에만 한 번 재작성한다.
+  // 잘못된 응답 자체는 넘기지 않고, 재작성 결과는 도구나 변경안으로 해석하지 않는다.
+  async function retryPlainAnswer() {
+    signal.throwIfAborted();
+    const text = await exec(
+      [
+        finalInstruction,
+        '읽기 전용 조사 최종 답변이다. 추가 조회 없이 sources에서 확인한 사실과 한계만 한국어 일반 텍스트로 적는다.',
+        'JSON, 도구 요청, 코드 블록, 변경안 출력을 금지한다. 코드 원문과 민감정보를 노출하지 않는다.',
+        'httpCandidates와 오류 정의만으로 실제 원인을 단정하지 않는다. login과 mismatch가 모두 참일 때만 비밀번호 불일치로 판단한다.',
+      ].join('\n'),
+      {
+        ...data,
+        tools: [],
+        remainingFiles: 0,
+        sha: snapshot.sha,
+        base: git.base,
+        sources,
+        observed,
+        skipped,
+      },
+    );
+    signal.throwIfAborted();
+    if (
+      typeof text !== 'string' ||
+      !text.trim() ||
+      /^\s*(?:\{|\[|\x60{3})/.test(text) ||
+      commandShape.test(text)
+    )
+      throw new Error('model response');
+    return answer(scrub(text.trim()));
+  }
   for (let step = 0; step <= maxSteps; step++) {
     signal.throwIfAborted();
     const hasSource = Object.keys(sources).length > 0;
@@ -402,10 +443,14 @@ export async function runWorkflow({
       !wantsChange && (!requiresCode || hasSource) ? onSteer : undefined,
     );
     signal.throwIfAborted();
+    const canRewrite = action === 'inspect' && hasSource && !onlyDefinition;
     let call;
     try {
       call = response(raw);
     } catch (error) {
+      if (commandShape.test(raw)) throw new Error('invalid tool');
+      if (wantsChange || (requiresCode && !hasSource)) throw error;
+      if (canRewrite) return retryPlainAnswer();
       if (recovery || step === maxSteps) throw error;
       recovery = '이전 응답 형식이 잘못됐다. 조회 결과를 다시 요청하지 말고 지시된 형식으로 답한다';
       continue;
@@ -489,10 +534,14 @@ export async function runWorkflow({
       Object.keys(call).every((key) => ['summary', 'edits'].includes(key))
     )
       return { edits: call.edits, summary: call.summary, snapshot, sources };
-    if (!wantsChange && typeof call.answer === 'string' && Object.keys(call).length === 1) {
-      const prefix = snapshot ? git.repo + ' · ' + snapshot.sha.slice(0, 8) + '\n' : '';
-      return { answer: prefix + call.answer, evidence: evidence() };
-    }
+    if (
+      !wantsChange &&
+      typeof call.answer === 'string' &&
+      call.answer.trim() &&
+      Object.keys(call).length === 1
+    )
+      return answer(call.answer);
+    if (canRewrite && !commandShape.test(JSON.stringify(call))) return retryPlainAnswer();
     throw new Error('model response');
   }
   throw new Error('invalid tool');

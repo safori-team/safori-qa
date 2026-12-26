@@ -201,7 +201,7 @@ test('허용된 형식의 없는 경로와 반복 조회는 한 번 복구하고
   for (const response of [
     [{ tool: 'feature.read', paths: ['src/statistics.js'] }],
     [read, read],
-    [read, '{"tool":'],
+    [read, '{"summary":'],
   ]) {
     const f = fixture(t, [...response, '통계 오류 조건을 확인했습니다']);
     await f.send('demo-server 통계 코드 확인해 줘');
@@ -215,6 +215,84 @@ test('허용된 형식의 없는 경로와 반복 조회는 한 번 복구하고
     await f.send('demo-server 통계 코드 확인해 줘');
     assert.deepEqual(f.calls, ['snapshot']);
     assert.equal(f.inputs.length, 1);
+  }
+});
+
+test('4052 연관 저장소 조사에서 요약 객체가 오면 같은 출처와 커밋으로 평문만 한 번 요청한다', async () => {
+  const files = {
+    'src/ErrorStatus.java': 'USER_NOT_FOUND(BAD_REQUEST, 4052, "unknown")',
+    'src/ExceptionAdvice.java': 'class ExceptionAdvice {}',
+  };
+  const calls = [],
+    reads = [];
+  const output = await runWorkflow({
+    exec: async (prompt, input) => {
+      calls.push(structuredClone({ prompt, input }));
+      return calls.length === 1
+        ? JSON.stringify({ answer: '잘못된 이전 결과', evidence: ['임의 출처'] })
+        : '4052는 계정 조회 실패입니다. 실제 입력값은 확인되지 않았습니다.';
+    },
+    data: {
+      request: '로그인 거절 이유를 확인해줘',
+      incident: {
+        card: {
+          environment: 'user-testflight-alpha',
+          status: 400,
+          details: { method: 'POST', path: '/v1/api/auth/sign-in', code: '4052', status: '400' },
+        },
+      },
+    },
+    git: {
+      repo,
+      base: 'main',
+      prefixes: ['src/'],
+      snapshot: async () => ({ sha, entries: Object.keys(files).map((path) => ({ path })) }),
+      files: async (_, [path]) => {
+        reads.push(path);
+        return { [path]: files[path] };
+      },
+    },
+    signal: AbortSignal.timeout(1000),
+    action: 'inspect',
+    phase: () => {},
+  });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(reads, Object.keys(files));
+  assert.deepEqual(calls[1].input.sources, files);
+  assert.equal(calls[1].input.sha, sha);
+  assert.deepEqual(calls[1].input.tools, []);
+  assert.equal(calls[1].input.remainingFiles, 0);
+  assert.match(calls[1].prompt, /일반 텍스트/);
+  assert.doesNotMatch(JSON.stringify(calls[1]), /잘못된 이전 결과|임의 출처/);
+  assert.match(output.answer, /demo-server · aaaaaaaa\n4052/);
+  assert.deepEqual(output.evidence.files, reads);
+});
+
+test('읽기 전용 평문 재요청은 도구 실행, 변경안, JSON 재응답을 받지 않는다', async (t) => {
+  for (const invalid of [read, fix, { summary: '두 번째 요약' }, { answer: '다시 JSON' }]) {
+    const f = fixture(t, [read, { summary: '첫 요약' }, invalid, '추가 요청 금지']);
+    await f.send('demo-server 통계 코드 확인해 줘');
+    assert.equal(f.inputs.length, 3);
+    assert.deepEqual(f.calls, ['snapshot', path]);
+    assert.match(f.sent.at(-1), /응답 형식/);
+    assert.doesNotMatch(f.sent.at(-1), /요약|다시 JSON/);
+  }
+});
+
+test('근거 없는 요약, 잘못된 도구와 변경 응답은 평문 재요청으로 우회하지 않는다', async (t) => {
+  for (const [text, responses] of [
+    ['코드 확인해 줘', [{ summary: '출처 없음' }]],
+    ['코드 확인해 줘', [read, { tool: 'shell', command: 'echo' }]],
+    ['코드 확인해 줘', [read, '{"tool":']],
+    ['코드 확인해 줘', [read, fix]],
+    ['코드 수정해 줘', [read, { summary: '수정 내역 없음' }]],
+    ['코드 수정해 줘', [read, '{"edits":']],
+  ]) {
+    const f = fixture(t, [...responses, '평문 복구 금지']);
+    await f.send('demo-server ' + text);
+    assert.equal(f.inputs.length, responses.length);
+    assert.equal(f.writes.length + f.tests.length, 0);
+    assert.doesNotMatch(f.sent.at(-1), /평문 복구 금지|출처 없음/);
   }
 });
 

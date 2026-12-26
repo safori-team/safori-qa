@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describePermissions } from './github.js';
-import { runWorkflow } from './workflow.js';
+import { errorDefinition, runWorkflow } from './workflow.js';
 import { editFiles } from './work.js';
 import { sentryEvidence, readFailure, evidenceText, rejectionReport } from './sentry-query.js';
 export { sentryEvidence } from './sentry-query.js';
@@ -73,7 +73,7 @@ const reasons = {
   'file selection': '허용된 경로에서 관련 구현을 찾지 못했습니다.',
   'sensitive file': '관련 파일에서 민감정보가 감지돼 소스 전달을 차단했습니다.',
   'too much source': '허용된 소스 조회 크기를 초과했습니다.',
-  'model response': '모델이 변경안 형식을 충족하지 못했습니다.',
+  'model response': '모델 응답 형식을 해석하지 못했습니다.',
   'codex login': '봇의 Codex 인증 상태를 확인해야 합니다.',
   'claude login': '봇의 Claude 인증 상태를 확인해야 합니다.',
   'invalid edits': '적용 가능한 변경 목록이 없습니다.',
@@ -483,6 +483,8 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         };
         let peer = false;
         const inspected = { target: 0, peer: 0 };
+        const excluded = { target: [], peer: [] };
+        let definitionMatched = false;
         let contracts = [];
         // 이미 검증한 읽기 전용 구현 중 크기 한도 안의 완전한 파일만 교차 확인한다.
         // 별도 입력으로 전달해 패치 적용 대상이나 저장된 조사 이력에 섞이지 않게 한다.
@@ -515,8 +517,23 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
               if (other) {
                 peerSha = data.sha;
                 contracts = contractSources(data.sources);
+                if (known) {
+                  const code = found.details.code;
+                  const expected = {
+                    4052: 'USER_NOT_FOUND',
+                    4053: 'USER_PASSWORD_NOT_MATCH',
+                    4351: 'ACCOUNT_INACTIVE',
+                  };
+                  const entry = Object.entries(data.sources).find(([path]) =>
+                    path.endsWith('/ErrorStatus.java'),
+                  );
+                  const definition = errorDefinition(entry?.[1], code);
+                  definitionMatched =
+                    definition?.status === 'BAD_REQUEST' && definition.name === expected[code];
+                }
               }
               inspected[other ? 'peer' : 'target'] = Object.keys(data.sources).length;
+              excluded[other ? 'peer' : 'target'] = data.skipped.map((item) => item.reason);
               const related = data.files?.paths.filter((path) =>
                 found.locations.includes(path.split('/').at(-1)),
               );
@@ -571,6 +588,9 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           peer = true;
           task.transient = transient(error);
           peerFailure = failure(error, '연관 저장소 확인');
+          if (definitionMatched)
+            peerFailure =
+              '서버 코드 정의와 명세가 일치합니다. 실제 조회 조건은 미확인입니다.\n' + peerFailure;
           comparison = { unavailable: peerFailure };
         }
         signal.throwIfAborted();
@@ -593,11 +613,22 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           .join('\n');
         stage = '대상 저장소 확인';
         const git = await readAgain(() => target(found.repo), signal);
-        const progress = () =>
-          '소스 확인 · 대상 ' +
-          inspected.target +
-          '개' +
-          (peer ? ' · 연관 저장소 ' + inspected.peer + '개' : ' · 교차 분석 대상 미등록');
+        function progress() {
+          const skipped = [...excluded.target, ...excluded.peer];
+          const sensitive = skipped.filter((reason) => reason === 'sensitive file').length;
+          const oversized = skipped.filter((reason) => reason === 'too much source').length;
+          const limits = [
+            sensitive && '민감정보 필터 ' + sensitive + '개',
+            oversized && '크기 제한 ' + oversized + '개',
+          ].filter(Boolean);
+          return (
+            '소스 확인 · 대상 ' +
+            inspected.target +
+            '개' +
+            (peer ? ' · 연관 저장소 ' + inspected.peer + '개' : ' · 교차 분석 대상 미등록') +
+            (limits.length ? '\n조사에서 제외 · ' + limits.join(' · ') : '')
+          );
+        }
         let output, checked;
         for (let attempt = 0; attempt < 2; attempt++) {
           const request =
