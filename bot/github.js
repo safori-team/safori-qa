@@ -20,15 +20,52 @@ export function checkGitHubResponse(response) {
   throw new Error('github ' + response.status);
 }
 
-async function authenticatedApp(auth, signal) {
+async function authenticatedApp(auth, signal, path = '/app') {
   const { token } = await auth({ type: 'app' });
-  const response = await fetch('https://api.github.com/app', {
+  const response = await fetch('https://api.github.com' + path, {
     headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json' },
     redirect: 'error',
     signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
   });
   checkGitHubResponse(response);
   return response.json();
+}
+
+// 설치에 승인된 권한만 설명한다. 쓰기 토큰을 만들거나 저장소에 시험 커밋을 남기지 않는다.
+export function permissionSummary(installation, env) {
+  if (
+    !installation?.id ||
+    !installation.app_id ||
+    String(installation.id) !== env.GITHUB_INSTALLATION_ID ||
+    String(installation.app_id) !== env.GITHUB_APP_ID ||
+    installation.account?.login?.toLowerCase() !== env.TASK_REPOSITORY.split('/')[0].toLowerCase()
+  )
+    return '설치 권한 미확인 · 저장소와 앱 설치 정보가 일치하지 않습니다.';
+  if (installation.suspended_at) return 'GitHub App 설치가 일시 중지되어 있습니다.';
+  if (!installation.permissions) return 'GitHub App 설치 권한 미확인';
+  const { contents, pull_requests, checks } = installation.permissions;
+  const missing = [];
+  if (contents !== 'write') missing.push('코드 쓰기');
+  if (pull_requests !== 'write') missing.push('PR 쓰기');
+  const draft = missing.length ? missing.join('·') + ' 부족' : '코드·PR 쓰기 승인됨';
+  const ci = ['read', 'write'].includes(checks) ? 'CI 읽기 승인됨' : 'CI 읽기 부족';
+  return '설치 권한 · ' + draft + ' · ' + ci;
+}
+
+export async function describePermissions(git, signal) {
+  if (!git?.installationPermissions) return;
+  try {
+    signal.throwIfAborted();
+    const result = await git.installationPermissions(signal);
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    signal.throwIfAborted();
+    return (
+      '설치 권한 미확인' +
+      (/^github (?:40[134]|rate limit)$/.test(error.message) ? ' · ' + error.message : '')
+    );
+  }
 }
 
 // 조회마다 해당 API에 필요한 읽기 권한만 발급받는다
@@ -57,6 +94,7 @@ export async function github(env, api, identify) {
   if (!env.TASK_REPOSITORY) return null;
   const repo = env.TASK_REPOSITORY;
   const base = env.TASK_BASE;
+  let installationPermissions;
   const prefixes = env.TASK_PATHS?.split(',').map((p) => p.trim()) ?? [];
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^(?!.*\.\.)[\w.-]+(?:\/[\w.-]+)*$/.test(base) || !prefixes.length)
     throw new Error('repository config');
@@ -79,6 +117,8 @@ export async function github(env, api, identify) {
       privateKey: readFileSync(env.GITHUB_PRIVATE_KEY_FILE, 'utf8'),
     });
     identify = (signal) => authenticatedApp(auth, signal);
+    installationPermissions = async (signal) =>
+      permissionSummary(await authenticatedApp(auth, signal, '/repos/' + repo + '/installation'), env);
     api = async (path, signal, method = 'GET', data) => {
       const { token } = await auth({
         type: 'installation',
@@ -300,5 +340,16 @@ export async function github(env, api, identify) {
       '개'
     );
   }
-  return { repo, base, prefixes, snapshot, files, review, publish, reconcile, checks };
+  return {
+    repo,
+    base,
+    prefixes,
+    snapshot,
+    files,
+    review,
+    publish,
+    reconcile,
+    checks,
+    installationPermissions,
+  };
 }

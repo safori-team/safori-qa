@@ -476,6 +476,7 @@ function draftFixture(t, options = {}) {
     repo: 'org/Front',
     base: 'dev',
     prefixes: ['shared/'],
+    installationPermissions: options.permissions && (async () => options.permissions),
     snapshot: async () => ({ sha: 'a', baseSha: 'a', entries: [{ path }], existing: new Set([path]) }),
     files: async () => ({ [path]: 'const count = rows => rows.length;' }),
     publish: async (task, snapshot, changes, artifact, signal, checkpoint) => {
@@ -503,7 +504,7 @@ function draftFixture(t, options = {}) {
       if (options.early && !data.sources[path] && !prompt.includes('아직 소스를 확인하지 않았다'))
         return JSON.stringify({ question: '추가 근거가 있나요?' });
       if (!data.sources[path]) return JSON.stringify({ tool: 'feature.read', paths: [path] });
-      if (data.repo === 'org/Server') return '필수 필드는 날짜입니다.';
+      if (data.repo === 'org/Server') return options.peerNote ?? '필수 필드는 날짜입니다.';
       if (options.correct && !data.request.includes('직전 변경안'))
         return JSON.stringify({ edits: [change] });
       if (options.question) return JSON.stringify({ question: options.question });
@@ -520,6 +521,7 @@ function draftFixture(t, options = {}) {
     models,
     evidence: async () => {
       calls.push('lookup');
+      if (calls.filter((s) => s === 'lookup').length > 1) options.beforePublish?.();
       if (options.closed && calls.filter((s) => s === 'lookup').length > 1) throw Error('inactive');
       if (options.unavailable) throw Error('evidence');
       const code = options.changed && calls.filter((s) => s === 'lookup').length > 1 ? '4101' : '4100';
@@ -538,6 +540,23 @@ function draftFixture(t, options = {}) {
       };
     },
     repositories: {
+      sentryPeer: async (repo) => {
+        if (!options.profilePeer) return;
+        assert.equal(repo, git.repo);
+        return {
+          ...git,
+          repo: 'org/Server',
+          snapshot: async () => {
+            calls.push('peer');
+            if (options.peerFailures > 0) {
+              options.peerFailures--;
+              throw Error('github 503');
+            }
+            return git.snapshot();
+          },
+          publish: () => assert.fail(),
+        };
+      },
       sentryTarget: async (repo) => {
         if (options.peer && repo === 'org/Server') {
           if (options.peerFailure) throw Error('github 403');
@@ -1130,13 +1149,16 @@ test('다른 경로 또는 메서드, 미확인 상태와 후보 요청에만 �
 });
 
 test('앱 저장소 연결이 끊겨도 서버에서 확인한 조건과 실제 이벤트를 남긴다', async (t) => {
-  const f = draftFixture(t, { peer: true, targetMissing: true });
+  const peerNote = '필수 필드는 날짜입니다. ' + '검증한 조건입니다. '.repeat(32) + '마지막 수정 제안입니다.';
+  const f = draftFixture(t, { peer: true, targetMissing: true, peerNote });
   await f.handle(f.message());
   assert.match(
     f.sent.at(-1),
     /대상 저장소 확인.*설치 목록[\s\S]*연관 저장소 확인 · 필수 필드[\s\S]*오류 코드 4100/,
   );
   assert.doesNotMatch(f.sent.join('\n'), /request\.body|org\/Server|stats.ts/);
+  assert.match(f.sent.at(-1), /마지막 수정 제안입니다\./);
+  assert.ok(f.sent.at(-1).length <= 2000);
   assert.equal(f.writes.length, 0);
 });
 
@@ -1154,4 +1176,203 @@ test('수정 제안 뒤 질문은 같은 작성자의 공개 요약만 이어받
   await f.handle(mention(f, '<@42> 왜 그래?', 'other', 'ops'));
   assert.deepEqual(f.inputs.at(-1).history, []);
   assert.match(f.sent.at(-1), /Sentry 최신 이벤트/);
+});
+
+test('발행 매핑이 없는 공개 프로필은 읽기 전용으로 대조하고 일시 장애를 회복한다', async (t) => {
+  for (const failures of [1, 2]) {
+    const options = {
+      profilePeer: true,
+      peerFailures: failures,
+      permissions: '설치 권한 · 코드·PR 쓰기 승인됨 · CI 읽기 부족',
+    };
+    const f = draftFixture(t, options);
+    const first = f.message();
+    await f.handle(first);
+    if (failures === 2) {
+      assert.equal(f.writes.length, 0);
+      assert.match(f.sent.at(-1), /503.*일시 오류/);
+      const context = f.store.alertChat(first.id);
+      f.store.saveAlertChat(first.id, {
+        ...context,
+        checkedAt: Date.now() - 61000,
+        nextCheck: Date.now() - 1,
+      });
+      await f.handle(f.message(c1, '10000000000000008'));
+    }
+    assert.equal(f.writes.length, 1);
+    assert.ok(f.inputs.some((x) => x.repo === 'org/Server'));
+    await f.handle(mention(f, '<@42> 각 repo 접근 권한 있어?', 'permissions', 'ops'));
+    assert.match(
+      f.sent.at(-1),
+      /연관 저장소.*읽기 전용[\s\S]*코드·PR 쓰기 승인됨 · CI 읽기 부족[\s\S]*발행은 시도하지/,
+    );
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('자동 확인이 끝난 불확실한 발행도 상태 질문으로 기존 PR과 CI를 복구한다', async (t) => {
+  const options = { lost: true, uncertain: true, checks: () => '통과' };
+  const f = draftFixture(t, options);
+  await f.handle(f.message());
+  const job = f.store.get(card.id);
+  f.store.save({ ...job, poll: { done: true, sha: 'b' } });
+  await f.handle(mention(f, '<@42> CI 결과 알려줘', 'ci1', 'writer'));
+  assert.match(f.sent.at(-1), /발행 여부 미확인.*중복 발행하지/);
+  assert.equal(f.store.get(card.id).pending.sha, 'b');
+  options.uncertain = false;
+  await f.handle(mention(f, '<@42> PR 상태 알려줘', 'ci2', 'writer'));
+  assert.match(f.sent.at(-1), /draft\/1[\s\S]*CI 통과/);
+  assert.equal(f.store.get(card.id).pending, undefined);
+  assert.equal(f.store.get(card.id).state, 'ready');
+  assert.equal(f.writes.length, 1);
+});
+
+test('최종 검증 중 그룹이 교체되면 발행을 시작하지 않는다', async (t) => {
+  const f = draftFixture(t, {
+    beforePublish: () => {
+      f.store.startDiscordGroup('server:example.sentry.io:alpha:123:user-dev', c1, '10000000000000009');
+    },
+  });
+  await f.handle(f.message());
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.calls.includes('publish'), false);
+  assert.match(f.sent.at(-1), /최신 알림 스레드/);
+});
+
+test('HTTP 상태가 바뀐 재발은 새로 분석하고 같은 채널의 이전 PR만 조회한다', async (t) => {
+  for (const channel of [c1, c2]) {
+    const f = draftFixture(t, { checks: () => '통과' });
+    await f.handle(f.message());
+    const other = f.message(channel, '10000000000000009');
+    other.embeds[0].description = 'Request failed with status code 500';
+    await f.handle(other);
+    assert.equal(f.starts.length, 2);
+    const context = f.store.alertChat(other.id);
+    assert.equal(context.card.status, 500);
+    assert.equal(context.readOnly, true);
+    assert.equal(context.previousThread, channel === c1 ? card.id : undefined);
+    const ask = (text, id) =>
+      f.handle({
+        ...mention(f, '<@42> ' + text, id, 'writer'),
+        channelId: other.id,
+        channel: f.threads.get(other.id),
+      });
+    await ask('Draft PR 올려줘', 'write');
+    assert.match(f.sent.at(-1), /읽기 전용/);
+    await ask('CI 결과 확인해줘', 'check');
+    if (channel === c1) assert.match(f.sent.at(-1), /draft\/1[\s\S]*CI 통과/);
+    else assert.doesNotMatch(f.sent.at(-1), /draft\/1|CI 통과/);
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('반복 알림에 답장하면 동일 채널의 검증된 원문에 한해 최초 스레드에서 조회한다', async (t) => {
+  const options = { question: '추가 확인 필요' };
+  const f = draftFixture(t, options);
+  const first = f.message(),
+    repeat = f.message(c1, '10000000000000008');
+  await f.handle(first);
+  await f.handle(repeat);
+  const replies = [];
+  const ask = (text, id, source = repeat) =>
+    f.handle({
+      ...mention(f, '<@42> ' + text, id, 'writer'),
+      channelId: c1,
+      channel: { id: c1, isThread: () => false },
+      client: { ...first.client, user: { id: '42' } },
+      reply: async (text) => replies.push(text),
+      reference: { messageId: repeat.id, channelId: c1 },
+      fetchReference: async () => source,
+    });
+  await ask('각 repo 접근 권한 있어?', 'access');
+  assert.match(replies.at(-1), new RegExp(first.id));
+  assert.match(f.sent.at(-1), /허용 파일/);
+  options.question = undefined;
+  await ask('Draft PR 올려줘', 'write');
+  assert.match(f.sent.at(-1), /변경 명령/);
+  assert.equal(f.writes.length, 0);
+  await ask('각 repo 접근 권한 있어?', 'fake', { ...repeat, channelId: c2 });
+  assert.match(replies.at(-1), /최근 24시간/);
+  await ask('각 repo 접근 권한 있어?', 'wrong', { ...repeat, author: { bot: true, id: 'other' } });
+  assert.match(replies.at(-1), /최근 24시간/);
+});
+
+test('이전 알림의 이슈를 복원하고 재조회 실패 시 과거 로그인 판정을 현재 값에서 지운다', async (t) => {
+  let count = 0;
+  const f = fixture(t, {
+    readEvent: async (issue) => {
+      assert.equal(issue, '123');
+      if (++count > 1) throw Error('sentry forbidden');
+      return {
+        login: true,
+        mismatch: true,
+        details: { method: 'POST', path: '/auth/sign-in', status: '400', code: '4053' },
+      };
+    },
+  });
+  const first = f.message();
+  await f.handle(first);
+  const context = f.store.alertChat(card.id);
+  delete context.issue;
+  f.store.saveAlertChat(card.id, context);
+  const message = mention(f, '<@42> 지금은 어때?', 'again');
+  message.channel.fetchStarterMessage = async () => first;
+  await f.handle(message);
+  assert.equal(count, 2);
+  assert.equal(f.data.at(-1).card.mismatch, false);
+  assert.equal(f.data.at(-1).card.login, false);
+  assert.match(f.sent.at(-1), /403/);
+});
+
+test('채널의 앱별 PR 상태 질문은 해당 앱 스레드만 열고 잠금과 모호한 대상은 유지한다', async (t) => {
+  const f = draftFixture(t, { checks: () => '통과' });
+  const first = testFlight(f.message(prod1));
+  await f.handle(first);
+  const second = testFlight(f.message(prod1, '10000000000000009'), 'care-testflight-alpha');
+  await f.handle(second);
+  const care = f.threads.get(second.id);
+  const replies = [];
+  let opens = 0;
+  care.archived = true;
+  care.setArchived = async (value) => {
+    opens++;
+    care.archived = value;
+    return care;
+  };
+  const ask = (content, id) =>
+    f.handle({
+      ...mention(f, '<@42> ' + content, id, 'writer'),
+      channelId: prod1,
+      channel: { id: prod1, isThread: () => false },
+      client: { ...first.client, user: { id: '42' } },
+      reply: async (text) => replies.push(text),
+    });
+  await ask('TestFlight PR 상태는?', 'ambiguous');
+  assert.match(replies.at(-1), /최근 24시간/);
+  assert.equal(opens, 0);
+  await ask('케어 앱 PR 올렸어?', 'care');
+  assert.match(replies.at(-1), new RegExp(second.id));
+  assert.equal(opens, 1);
+  assert.match(f.sent.at(-1), /CI 통과/);
+  care.locked = true;
+  care.archived = true;
+  await ask('care-testflight-alpha PR 상태는?', 'locked');
+  assert.match(replies.at(-1), /잠금/);
+  assert.equal(opens, 1);
+  assert.equal(f.writes.length, 2);
+});
+
+test('CI 답변 대기 중 PR 커밋이 바뀌면 이전 결과를 현재 결과로 표시하지 않는다', async (t) => {
+  const f = draftFixture(t, {
+    checks: () => {
+      const task = f.store.get(card.id);
+      task.pr.sha = 'new';
+      f.store.save(task);
+      return '통과';
+    },
+  });
+  await f.handle(f.message());
+  await f.handle(mention(f, '<@42> PR 상태 알려줘', 'changed', 'writer'));
+  assert.match(f.sent.at(-1), /이전 커밋/);
+  assert.doesNotMatch(f.sent.at(-1), /통과/);
 });

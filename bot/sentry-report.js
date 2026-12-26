@@ -34,7 +34,7 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, now = Da
       if (job.pending) {
         const pr = await git.reconcile(job.pending, signal);
         const task = current();
-        if (!task) return;
+        if (!task?.pending || task.pending.branch !== job.pending.branch) return;
         task.pr = pr;
         delete task.pending;
         task.reason = '기존 Draft PR 발행 확인 완료';

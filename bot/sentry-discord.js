@@ -11,6 +11,8 @@ const id = /^\d{16,20}$/;
 const isProd = /(?:^|[^a-z])(?:prod(?:uction)?|운영)(?:$|[^a-z])/iu;
 const isDev = /(?:^|[^a-z])(?:alpha|dev(?:elopment)?|개발)(?:$|[^a-z])/iu;
 const groupLifetime = 24 * 60 * 60 * 1000;
+const statusQuestion =
+  /\bci\b|(?:pr|풀\s*리퀘스트)(?:은|는|이|가)?\s*(?:상태|결과|어떻게|왜|링크|올렸|생성됐|생성되|진행|어디)|발행\s*상태|테스트\s*결과/iu;
 
 // TestFlight 알림은 운영 채널에 오지만 앱이 연결하는 서버는 alpha다.
 function alertScope(production, card) {
@@ -226,7 +228,7 @@ export function sentryDiscord({
         (excluded.includes('sentry') ? 'Sentry 조회 제외' : 'Sentry 상세 조회 미설정 · 수신 카드 기준');
     const current = found
       ? { ...card, login: found.login, mismatch: found.mismatch, details: found.details }
-      : { ...card, details: undefined };
+      : { ...card, ...(card.details && { login: false, mismatch: false }), details: undefined };
     return { active, http, found, sentry, current };
   }
 
@@ -235,11 +237,14 @@ export function sentryDiscord({
     const ref = message.reference;
     const rows = store.recentGroups(message.channelId, Date.now() - groupLifetime);
     const status = /\b([45]\d\d)\b/.exec(event.text)?.[1];
+    const userApp = /\buser\b|(?:유저|사용자)\s*앱/iu.test(event.text);
+    const careApp = /\bcare\b|케어\s*앱/iu.test(event.text);
     const matches = rows
       .map((row) => ({ ...row, card: store.alertChat(row.thread)?.card }))
       .filter(
         (row) =>
           row.card &&
+          (userApp === careApp || row.card.environment?.startsWith(userApp ? 'user-' : 'care-')) &&
           (!status || String(row.card.status) === status) &&
           (!/testflight|테스트플라이트/i.test(event.text) ||
             testFlightEnvironments.has(row.card.environment)),
@@ -247,17 +252,41 @@ export function sentryDiscord({
     const decision = intent(event.text);
     const explicit =
       ref?.messageId && ref.channelId === message.channelId && (!ref.guildId || ref.guildId === config.guild);
+    const action = command(event.text);
     const safeRead =
       !decision.write &&
       !decision.noPublish &&
-      !command(event.text) &&
-      !/\bpr\b|드래프트|발행|변경해|고쳐|수정해|만들어|올려/i.test(event.text);
+      (!action || action === 'status') &&
+      (statusQuestion.test(event.text) ||
+        !/\bpr\b|드래프트|발행|변경해|고쳐|수정해|만들어|올려/i.test(event.text));
     const list = /(?:목록|여러|전체|모든|몇\s*건|몇\s*개)/u.test(event.text);
-    const target = explicit
+    let target = explicit
       ? ref.messageId
       : !ref && safeRead && !list && matches.length === 1
         ? matches[0].thread
         : null;
+    // 반복 알림은 자체 스레드가 없다. 답장 대상의 발신자와 환경을 다시 확인한 뒤 조회만 연결한다.
+    let duplicate = false;
+    if (explicit && store.hasAlert(target) && !store.alertChat(target)) {
+      const source = await message.fetchReference?.().catch(() => null);
+      const parsed =
+        source?.id === target && source.channelId === message.channelId && sentryCard(source, config);
+      if (parsed) {
+        const scope = alertScope(parsed.production, parsed);
+        const group = store.discordGroup(groupKey(scope, parsed.issue, parsed));
+        const saved = group && store.alertChat(group.thread);
+        if (
+          group?.channel === message.channelId &&
+          saved?.issue === parsed.issue &&
+          saved.environment === scope &&
+          saved.card?.environment === parsed.environment &&
+          saved.card.status === parsed.status
+        ) {
+          target = group.thread;
+          duplicate = true;
+        }
+      }
+    }
     if (!target || !store.hasAlert(target) || store.alertChat(target)?.channel !== message.channelId) {
       const entries = matches
         .slice(0, 8)
@@ -272,20 +301,13 @@ export function sentryDiscord({
         ].join('\n'),
       );
     }
-    const thread = await message.client.channels.fetch(target).catch(() => null);
-    if (
-      thread?.id !== target ||
-      thread.guildId !== config.guild ||
-      thread.parentId !== message.channelId ||
-      thread.type !== 11 ||
-      thread.locked ||
-      thread.archived
-    )
+    const thread = await alertThread(message, { thread: target, channel: message.channelId });
+    if (!thread)
       return message.reply(
         '기존 알림 스레드에 답할 수 없습니다. 삭제·보관·잠금 또는 접근 권한을 확인하세요.',
       );
     await message.reply('대상 알림 <#' + target + '>에서 결과를 안내합니다.');
-    return followUp(message, thread, { ...event, thread: target, implicit: !explicit });
+    return followUp(message, thread, { ...event, thread: target, implicit: !explicit || duplicate });
   }
 
   async function followUp(message, thread = message.channel, received) {
@@ -303,17 +325,25 @@ export function sentryDiscord({
     if (!inside) return inChannel(message, event);
     if (!store.hasAlert(thread.id)) return;
     let context = store.alertChat(thread.id);
-    if (!context) {
+    if (!context?.issue) {
       // 이전 버전에서 만든 스레드는 접수 이력과 Sentry 원문을 함께 검증한다.
-      const original = await thread.fetchStarterMessage();
-      if (original?.id !== thread.id || original.channelId !== channel) return;
+      const original = await thread.fetchStarterMessage?.().catch(() => null);
+      if (original?.id !== thread.id || original.channelId !== channel)
+        return thread.send('기존 알림 원문을 조회하지 못해 이슈 연결을 확인할 수 없습니다.');
       const parsed = sentryCard(original, config);
       if (!parsed) return;
       const { issue, production: scope, ...card } = parsed;
       const environment = alertScope(scope, card);
       const group = store.discordGroup(groupKey(environment, issue, card));
-      if (group && group.thread !== thread.id) return;
-      context = { channel, environment, card, issue };
+      if (group && (group.thread !== thread.id || group.channel !== channel)) return;
+      if (
+        context &&
+        (context.channel !== channel ||
+          context.environment !== environment ||
+          context.card?.environment !== card.environment)
+      )
+        return;
+      context = context ? { ...context, issue } : { channel, environment, card, issue };
       store.saveAlertChat(thread.id, context);
     }
     const environment = alertScope(production, context.card);
@@ -346,11 +376,8 @@ export function sentryDiscord({
       (!decision.noPublish &&
         !suggest &&
         !decision.write &&
-        (decision.action === 'review' ||
-          /\bci\b|(?:pr|풀\s*리퀘스트)\s*(?:상태|결과|어떻게|왜|링크)|발행\s*상태|테스트\s*결과/iu.test(
-            text,
-          )));
-    if (event.implicit && (decision.write || decision.noPublish || action || draft))
+        (decision.action === 'review' || statusQuestion.test(text)));
+    if (event.implicit && (decision.write || decision.noPublish || (action && action !== 'status') || draft))
       return thread.send('변경 명령은 알림 원문에 답장하거나 해당 스레드에서 요청해야 합니다.');
     if (
       suggest ||
@@ -366,20 +393,6 @@ export function sentryDiscord({
         return thread.send(
           '이 알림의 Draft PR 자동 발행 설정이 꺼져 있습니다. 저장소 연결과 Sentry 읽기 설정을 확인해야 합니다.',
         );
-      if (!context.issue) {
-        const original = await thread.fetchStarterMessage();
-        const parsed = sentryCard(original, config);
-        if (
-          !parsed ||
-          original.id !== thread.id ||
-          original.channelId !== channel ||
-          alertScope(parsed.production, parsed) !== environment ||
-          parsed.environment !== context.card.environment
-        )
-          return;
-        context.issue = parsed.issue;
-        store.saveAlertChat(thread.id, context);
-      }
       const group = store.discordGroup(groupKey(environment, context.issue, context.card));
       if (!group || group.thread !== thread.id || group.channel !== channel)
         return thread.send('이전 알림 스레드입니다. 같은 이슈의 최신 스레드에서만 저장소 작업을 진행합니다.');
@@ -423,7 +436,7 @@ export function sentryDiscord({
           .filter(Boolean)
           .join('\n');
         const prompt = [
-          '현재 Sentry 알림의 질문에 한국어로 답한다. 이번 조회 결과가 이전 분석보다 우선이다. 지표 기준 시각과 조회 실패를 구분한다.',
+          '현재 Sentry 알림의 질문에 한국어로 답한다. 이번 조회 결과가 이전 분석보다 우선이다. 재조회가 실패했다면 이전 분석을 과거 시점의 근거로만 명시한다. 지표 기준 시각과 조회 실패를 구분한다.',
           '원인을 확인한 사실과 추정으로 구분한다. HTTP 후보를 원인으로 단정하지 않는다. 로그인과 400, 4053이 모두 확인되어야 비밀번호 불일치다.',
           '질문에 직접 답하고 확인 가능한 값을 다시 요구하지 않는다. 확인되지 않은 복구, 저장소 조회나 변경을 주장하지 않는다.',
           '핵심을 세 문장 내로 답한다. 아래에 조회 결과가 자동으로 붙으므로 수치와 시각을 나열하지 않는다. 이슈 누적 통계, Discord 수신 건수, 서버 요청 수를 혼동하지 않는다.',
@@ -476,20 +489,46 @@ export function sentryDiscord({
     }
   }
 
+  async function alertThread(message, group) {
+    if (!store.hasAlert(group.thread)) return false;
+    let thread;
+    try {
+      thread = await message.client.channels.fetch(group.thread);
+      const valid = (item) =>
+        item?.id === group.thread &&
+        item.type === 11 &&
+        item.guildId === config.guild &&
+        item.parentId === group.channel &&
+        !item.locked;
+      if (!valid(thread)) return false;
+      if (thread.archived) {
+        // 잠긴 스레드나 다른 채널의 스레드는 수정하지 않는다.
+        if (
+          group.channel !== message.channelId ||
+          !thread.setArchived ||
+          !store.isCurrentGroup(group.thread, group.channel)
+        )
+          return false;
+        thread = await thread.setArchived(false);
+        if (!valid(thread) || thread.archived) return false;
+      }
+    } catch {
+      return false;
+    }
+    return thread;
+  }
+
   async function repeat(message, group, key) {
-    // 다른 채널의 원문이나 링크를 옮기지 않고 첫 수신 안내의 건수만 갱신한다.
+    const thread = await alertThread(message, group);
+    if (!thread) return false;
+    // 첫 스레드에 이어서 처리할 수 있을 때만 기존 수신 횟수에 포함한다.
     const total = store.repeatDiscordGroup(key);
     if (!group.receipt) return true;
     try {
-      const thread = await message.client.channels.fetch(group.thread);
-      if (!thread || thread.locked) return false;
-      if (thread.id !== group.thread || thread.guildId !== config.guild || thread.parentId !== group.channel)
-        throw new Error('invalid alert thread');
-      if (!thread.archived)
-        await thread.messages.edit(
-          group.receipt,
-          'Sentry 수신 · 같은 이슈 총 ' + total + '건 · 같은 환경의 수신 건수',
-        );
+      await thread.messages.edit(
+        group.receipt,
+        'Sentry 수신 · 같은 이슈 총 ' + total + '건 · 같은 환경의 수신 건수',
+      );
     } catch (error) {
       if (error.code === 10003 || error.code === 50001 || error.code === 50013) return false;
       console.error('Discord alert count update failed');
@@ -500,26 +539,67 @@ export function sentryDiscord({
   async function open(message, key, issue, card, environment, metricsEnv) {
     const group = store.discordGroup(key);
     const channels = environment === 'alpha' ? config.channels : config.production;
-    if (
-      group &&
-      channels.has(group.channel) &&
-      Date.now() - group.updated < groupLifetime &&
-      (await repeat(message, group, key))
-    )
+    const recent = group && Date.now() - group.updated < groupLifetime;
+    const prior = group && store.alertChat(group.thread);
+    const statusChanged = prior?.card?.status && card.status && prior.card.status !== card.status;
+    if (recent && !statusChanged && channels.has(group.channel) && (await repeat(message, group, key)))
       return;
+    // 스레드 교체 시 기존 작업과 커밋은 원래 스레드에 남긴다. 새 ID로 PR을 다시 만들지 않는다.
+    const priorId = prior?.previousThread ?? group?.thread;
+    const origin = priorId && store.alertChat(priorId);
+    const task = priorId && store.get(priorId);
+    const legacy = prior && prior.startedAt == null && prior.checkedAt == null;
+    const readOnly = !!(
+      recent ||
+      legacy ||
+      task?.pending ||
+      task?.pr ||
+      task?.state === 'running' ||
+      prior?.readOnly
+    );
+    const sameChannel =
+      group?.channel === message.channelId &&
+      prior?.channel === group.channel &&
+      prior?.issue === issue &&
+      prior?.card?.environment === card.environment &&
+      origin?.channel === group.channel &&
+      origin?.issue === issue &&
+      origin?.card?.environment === card.environment &&
+      (!task || (task.sentry?.issue === issue && task.sentry.channel === group.channel));
+    const continuity = readOnly ? { readOnly, ...(sameChannel && { previousThread: priorId }) } : {};
+    const priorState = task?.pending
+      ? '기존 PR 발행 여부 미확정'
+      : task?.pr
+        ? '기존 Draft PR 발행 기록 있음'
+        : '이전 처리 기록';
     const thread =
       message.thread ?? (await message.startThread({ name: ('Sentry · ' + describe(card)).slice(0, 90) }));
-    if (thread.id !== message.id || thread.parentId !== message.channelId || thread.guildId !== config.guild)
+    if (
+      thread.id !== message.id ||
+      thread.parentId !== message.channelId ||
+      thread.guildId !== config.guild ||
+      (thread.type != null && thread.type !== 11) ||
+      thread.locked
+    )
       throw new Error('invalid alert thread');
     const receipt = await thread.send(
       'Sentry 수신 · ' +
         describe(card) +
         '\nGrafana 활성 알림과 최근 1시간 ' +
         metricsEnv +
-        ' HTTP 응답을 확인하고 있어요',
+        ' HTTP 응답을 확인하고 있어요' +
+        (readOnly ? '\n이전 알림과 중복 발행을 막기 위해 읽기 전용으로 재분석합니다.' : '') +
+        (continuity.previousThread ? '\n' + priorState + ' · <#' + priorId + '>' : ''),
     );
     store.startDiscordGroup(key, message.channelId, thread.id, receipt?.id);
-    store.saveAlertChat(thread.id, { channel: message.channelId, environment, card, issue });
+    store.saveAlertChat(thread.id, {
+      channel: message.channelId,
+      environment,
+      card,
+      issue,
+      ...continuity,
+      startedAt: Date.now(),
+    });
     return thread;
   }
 
@@ -562,18 +642,34 @@ export function sentryDiscord({
     if (checking.has(id) || !store.hasAlert(id)) return;
     const previous = store.alertChat(id);
     const saved = store.get(id);
+    if (!previous) return;
+    // 구버전에는 재시도 시각과 중단 여부를 나타내는 별도 필드가 없다.
+    // 새 알림이 실제로 도착했을 때에만 이전 분석 누락과 근거 부족을 한 번 다시 조사한다.
+    const legacy =
+      !scheduled &&
+      previous.checkedAt == null &&
+      previous.startedAt == null &&
+      (!saved ||
+        (saved.state === 'handoff' &&
+          saved.sentry?.issue === previous?.issue &&
+          saved.sentry.channel === previous.channel &&
+          !saved.pr &&
+          !saved.pending &&
+          saved.reason === '소스에서 수정할 결함을 특정하지 못했습니다. 재현 조건을 확인해 주세요.'));
     if (
-      !previous ||
       Date.now() - previous.checkedAt < 60000 ||
       (scheduled && (!previous.nextCheck || previous.nextCheck > Date.now())) ||
-      (previous.failed
-        ? !!saved
-        : !drafts ||
-          !saved?.retryable ||
-          saved.state !== 'handoff' ||
-          saved.version >= 3 ||
-          saved.pending ||
-          saved.pr)
+      (!legacy &&
+        (previous.failed
+          ? !!saved
+          : !drafts ||
+            previous.readOnly ||
+            previous.legacyReview ||
+            !saved?.retryable ||
+            saved.state !== 'handoff' ||
+            saved.version >= 3 ||
+            saved.pending ||
+            saved.pr))
     )
       return;
     const { issue, card, environment, channel } = previous;
@@ -591,7 +687,7 @@ export function sentryDiscord({
       const attempt = (previous.attempt ?? 0) + 1;
       const nextCheck = attempt < 2 ? Date.now() + 600000 : undefined;
       const latest = { ...previous, attempt, checkedAt: Date.now(), nextCheck };
-      store.saveAlertChat(id, latest);
+      if (!legacy) store.saveAlertChat(id, latest);
       const thread = await client.channels.fetch(id);
       if (
         thread?.id !== id ||
@@ -602,6 +698,13 @@ export function sentryDiscord({
         thread.archived
       )
         return;
+      if (store.discordGroup(group.key)?.thread !== id) return;
+      if (legacy) {
+        if (store.get(id)?.version !== saved?.version) return;
+        store.saveAlertChat(id, { ...previous, legacyReview: true, checkedAt: Date.now() });
+        await thread.send('기존 알림의 재발을 확인해 최신 근거를 읽기 전용으로 다시 분석합니다.');
+        return await analyze(thread, issue, card, environment);
+      }
       if (previous.failed) {
         if (attempt <= 2 && !store.get(id)) await analyze(thread, issue, card, environment, attempt);
         return;
@@ -626,7 +729,8 @@ export function sentryDiscord({
       };
       store.saveAlertChat(id, refreshed);
       await thread.send(refreshed.analysis);
-      await drafts.run(thread, refreshed, null, limited, obs.found, true);
+      if (store.discordGroup(group.key)?.thread === id)
+        await drafts.run(thread, refreshed, null, limited, obs.found, true);
     } finally {
       checking.delete(id);
     }
@@ -635,6 +739,7 @@ export function sentryDiscord({
   async function analyze(thread, issue, card, environment, attempt = 0) {
     const production = environment !== 'alpha';
     const metricsEnv = environment === 'prod' ? 'prod' : 'alpha';
+    const original = store.alertChat(thread.id);
     const schedule = () => ({
       attempt,
       checkedAt: Date.now(),
@@ -682,6 +787,8 @@ export function sentryDiscord({
       }
       await thread.send(result);
       store.saveAlertChat(thread.id, {
+        ...original,
+        failed: undefined,
         channel: thread.parentId,
         ...schedule(),
         issue,
@@ -692,6 +799,11 @@ export function sentryDiscord({
         analysis: result,
       });
     } catch {
+      if (original.legacyReview && store.get(thread.id)) {
+        store.saveAlertChat(thread.id, { ...original, failed: true, checkedAt: Date.now() });
+        await thread.send('기존 알림 재분석을 완료하지 못했습니다. 이전 작업과 발행 상태를 유지합니다.');
+        return;
+      }
       store.saveAlertChat(thread.id, { ...store.alertChat(thread.id), failed: true, ...schedule() });
       await thread.send(
         '분석 보류 · 첫 분석을 완료하지 못했습니다. ' +
@@ -701,7 +813,13 @@ export function sentryDiscord({
       );
       return;
     }
-    if (drafts) await drafts.run(thread, store.alertChat(thread.id), null, limited, found);
+    if (
+      drafts &&
+      !original.readOnly &&
+      !original.legacyReview &&
+      store.discordGroup(groupKey(environment, issue, card))?.thread === thread.id
+    )
+      await drafts.run(thread, store.alertChat(thread.id), null, limited, found);
   }
   handle.recheck = async (client) => {
     if (!config) return;

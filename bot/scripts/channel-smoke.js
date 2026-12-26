@@ -5,9 +5,11 @@ import { createModels } from '../models.js';
 import { openStore } from '../store.js';
 import { sentryDiscord, sentryDiscordSettings } from '../sentry-discord.js';
 import { createSentryDrafts } from '../sentry-drafts.js';
+import { permissionSummary } from '../github.js';
 
 if (process.argv[2] !== '--model') throw new Error('실제 Codex 구독을 사용하려면 --model 지정');
 const dialogue = process.argv[3] === '--dialogue';
+let frontUnavailable = false;
 const env = {
   ...process.env,
   OPENAI_MODE: 'codex',
@@ -21,6 +23,7 @@ const env = {
   SENTRY_ORG: 'fixture',
   TASK_ORG: 'fixture',
   GITHUB_APP_ID: '1',
+  GITHUB_INSTALLATION_ID: '2',
   SENTRY_READ_TOKEN: 'fake',
   DISCORD_SENTRY_DRAFT_REPOS: '{"app":"fixture/Front","backend":"fixture/Server"}',
 };
@@ -55,11 +58,22 @@ if (dialogue) {
 }
 const repositories = {
   async sentryTarget(repo) {
+    if (frontUnavailable && repo === 'fixture/Front') throw new Error('github 404');
     const entries = Object.keys(files[repo]).map((path) => ({ path }));
     return {
       repo,
       base: 'dev',
       prefixes: ['src/', 'test/'],
+      installationPermissions: async () =>
+        permissionSummary(
+          {
+            id: 2,
+            app_id: 1,
+            account: { login: 'fixture' },
+            permissions: { contents: 'write', pull_requests: 'write', checks: 'read' },
+          },
+          { ...env, TASK_REPOSITORY: repo },
+        ),
       snapshot: async () => ({
         sha: 'abc12345',
         baseSha: 'abc12345',
@@ -128,6 +142,7 @@ const thread = {
   isThread: () => true,
   guildId: config.guild,
   sendTyping: async () => {},
+  messages: { edit: async () => {} },
   send: async (text) => {
     sent.push(text);
     console.log(text);
@@ -137,7 +152,7 @@ const thread = {
 channels.set(thread.id, thread);
 const client = { user: { id: '42' }, channels: { fetch: async (id) => channels.get(id) } };
 try {
-  await handle({
+  const alert = {
     id: thread.id,
     client,
     guildId: config.guild,
@@ -152,9 +167,10 @@ try {
       },
     ],
     startThread: async () => thread,
-  });
+  };
+  await handle(alert);
   let count = 0;
-  async function ask(request) {
+  async function ask(request, reference) {
     const before = sent.length;
     console.log('\n질문 ' + ++count + ' · ' + request);
     await handle({
@@ -166,6 +182,16 @@ try {
       channel: thread,
       mentions: { users: new Map([['42', {}]]) },
       content: '<@42> ' + request,
+      ...(reference && {
+        channelId: thread.parentId,
+        channel: { id: thread.parentId, isThread: () => false },
+        reference: { messageId: reference.id, channelId: thread.parentId },
+        fetchReference: async () => reference,
+        reply: async (text) => {
+          assert.ok(text.includes(thread.id));
+          console.log('채널 답장 · 원래 알림 스레드로 연결');
+        },
+      }),
     });
     assert.ok(sent.length > before);
     assert.ok(sent.slice(before).every((answer) => answer.length <= 2000));
@@ -178,15 +204,32 @@ try {
   const proposal = '각 repo에 접근할 수 있는 권한을 줬던거 같은데? 수정 제안해줘';
   if (dialogue) {
     assert.match(sent.at(-1), /4052.*계정 조회 실패/);
-    assert.match(await ask('부족한 정보를 정리해줘'), /4052/);
-    await ask('비밀번호가 틀린 거야?');
-    assert.match(await ask('지금 각 repo에 접근 권한 있어?'), /허용 파일.*[\s\S]*쓰기 권한은 확인하지/);
-    assert.match(await ask(proposal), /수정 제안 · 소스 확인 · 대상 [1-9].*연관 저장소 [1-9]/);
-    await ask('그럼 뭘 고치면 돼?');
-    assert.match(await ask('분석해서 Draft PR을 올려'), /Draft PR 보류[\s\S]*4052/);
-    await ask('왜 보류했어?');
-    await ask('Grafana에 요청이 없으면 복구된 거야?');
-    assert.match(await ask('CI 결과 확인해줘'), /Draft PR이 없어.*CI 결과[\s\S]*4052/);
+    if (!process.argv.includes('--partial-only')) {
+      assert.match(await ask('부족한 정보를 정리해줘'), /4052/);
+      await ask('비밀번호가 틀린 거야?');
+      assert.match(
+        await ask('지금 각 repo에 접근 권한 있어?', alert),
+        /허용 파일.*[\s\S]*코드·PR 쓰기 승인됨.*CI 읽기 승인됨/,
+      );
+      assert.match(await ask(proposal), /수정 제안 · 소스 확인 · 대상 [1-9].*연관 저장소 [1-9]/);
+      await ask('그럼 뭘 고치면 돼?');
+      assert.match(await ask('분석해서 Draft PR을 올려'), /Draft PR 보류[\s\S]*4052/);
+      await ask('왜 보류했어?');
+      await ask('Grafana에 요청이 없으면 복구된 거야?');
+      assert.match(await ask('CI 결과 확인해줘'), /Draft PR이 없어.*CI 결과[\s\S]*4052/);
+    }
+    frontUnavailable = true;
+    console.log('\n조건 변경 · 대상 저장소만 GitHub 404로 응답');
+    const duplicate = { ...alert, id: '10000000000000005', startThread: () => assert.fail() };
+    await handle(duplicate);
+    assert.match(
+      await ask('지금 각 repo에 접근 권한 있어?', duplicate),
+      /대상 저장소.*찾지 못했[\s\S]*연관 저장소.*허용 파일/,
+    );
+    assert.match(
+      await ask('접근 가능한 코드만 보고 수정 제안해줘'),
+      /일부 조회 성공.*대상 저장소.*404[\s\S]*4052/,
+    );
     assert.equal(records.length, 0);
     console.log('대화 검증 성공 · 실제 발행 없음');
   } else {

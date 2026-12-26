@@ -59,6 +59,8 @@ export function openStore(path) {
         )
         .all(channel, since),
     discordGroup: (key) => db.prepare('SELECT * FROM discord_alert_groups WHERE key=?').get(key),
+    isCurrentGroup: (thread, channel) =>
+      !!db.prepare('SELECT 1 FROM discord_alert_groups WHERE thread=? AND channel=?').get(thread, channel),
     hasAlert: (thread) => !!db.prepare('SELECT 1 FROM events WHERE id=?').get('sentry-discord:' + thread),
     alertChat(thread, actor = '') {
       return JSON.parse(

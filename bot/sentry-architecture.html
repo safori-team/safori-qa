@@ -42,7 +42,7 @@ a{color:#12577f}ol{padding-left:24px}li{margin:8px 0}small{display:block;color:#
 <article><b>자동 처리 또는 발행 요청</b>구현 변경 + 새 회귀 테스트<br>이벤트와 기준 커밋 재검증<br>Draft PR → CI 결과 자동 확인</article>
 </div></div>
 <h2>적용 조건</h2>
-<p>Front와 Server 양쪽을 Sentry 매핑과 GitHub App 프로필에 등록해야 교차 분석한다. 한쪽만 매핑하면 해당 저장소만 조사한다. 연관 저장소는 읽기 전용이다.</p>
+<p>발행 대상은 Sentry 매핑과 GitHub App 설치 목록, 저장소 프로필이 일치해야 한다. 짝이 되는 Front 또는 Server가 발행 매핑에 없어도 설치된 공개 저장소이고 허용된 프로필이 있으면 읽기 전용으로 대조한다.</p>
 <small>경로에서 쿼리와 호스트를 빼고 미등록 구간을 가린다. 앱은 3~6자리 숫자 오류 코드만 추가한다. 과거 이벤트에 없던 값은 복원되지 않는다.</small>
 <footer><span>SAFORI QA　 /　 2026.12.26</span><span>자동 병합·배포 없음</span></footer>
 </section>

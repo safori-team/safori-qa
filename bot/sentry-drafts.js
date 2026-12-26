@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { describePermissions } from './github.js';
 import { runWorkflow } from './workflow.js';
 import { editFiles } from './work.js';
 import { sentryEvidence, readFailure, evidenceText, rejectionReport } from './sentry-query.js';
@@ -46,6 +48,15 @@ function publicNote(value) {
 
 const reasons = {
   'unknown repo': 'GitHub App 설치 목록, 저장소 프로필 또는 보관 상태를 확인해야 합니다.',
+  'app required': 'GitHub App이 설정되지 않았습니다.',
+  'missing profile': '이 저장소가 봇의 저장소 프로필에 등록되지 않았습니다.',
+  'missing installation repo':
+    'GitHub App 설치 목록에서 공개 범위와 조직 조건을 만족하는 대상 저장소를 찾지 못했습니다.',
+  'archived repo': '보관된 저장소라 변경할 수 없습니다.',
+  'invalid base': '기준 브랜치 설정 형식이 올바르지 않습니다.',
+  'peer unavailable': '연관 저장소 프로필은 있지만 허용된 공개 저장소 목록에서 조회할 수 없습니다.',
+  'old thread': '최신 알림 스레드가 바뀌어 중복 발행을 중단했습니다.',
+  'repository list': '앱 설치와 공개 범위에 맞는 저장소가 없습니다.',
   evidence: 'Sentry 이슈와 해당 환경의 이벤트를 확인하지 못했습니다.',
   inactive: '현재 처리할 수 있는 미해결 이슈가 아닙니다.',
   'changed base': '기준 브랜치가 바뀌어 변경을 중단했습니다.',
@@ -57,7 +68,7 @@ const reasons = {
   'github rate limit': 'GitHub 조회 한도에 도달했습니다.',
   'github 401': 'GitHub App 인증에 실패했습니다.',
   'github 403': 'GitHub App의 해당 작업 권한이 없습니다.',
-  'github 404': 'GitHub에서 대상 저장소·브랜치 또는 PR을 찾지 못했습니다.',
+  'github 404': 'GitHub 404 · 요청한 리소스를 찾지 못했습니다. 접근 제한 여부는 판별할 수 없습니다.',
   'no files': '기준 브랜치에 허용된 소스 파일이 없습니다.',
   'file selection': '허용된 경로에서 관련 구현을 찾지 못했습니다.',
   'sensitive file': '관련 파일에서 민감정보가 감지돼 소스 전달을 차단했습니다.',
@@ -74,11 +85,47 @@ const reasons = {
 function failure(error, stage) {
   if (error.name === 'TimeoutError') return stage + ' 시간 초과';
   if (error.message?.startsWith('sentry ') || stage === 'Sentry 상세 조회') return readFailure(error);
+  // Octokit은 설치 토큰 발급 실패 시 HTTP 상태를 별도 필드로 제공한다. 원문은 전송하지 않는다.
+  if ([401, 403, 404, 422].includes(error.status))
+    return stage + ' · GitHub App 인증 또는 요청 권한을 확인할 수 없습니다 (HTTP ' + error.status + ').';
+  if (/^github 5\d\d$/.test(error.message))
+    return stage + ' · GitHub HTTP ' + error.message.slice(-3) + ' · 일시 오류';
   return (
     stage +
     ' · ' +
     (Object.hasOwn(reasons, error.message) ? reasons[error.message] : '응답을 확인할 수 없습니다.')
   );
+}
+
+function transient(error) {
+  return (
+    error.name === 'TimeoutError' ||
+    /^(github (5\d\d|rate limit)|sentry (offline|rate)|fetch failed)$/.test(error.message)
+  );
+}
+
+// GET과 프로필 조회에만 적용한다. 쓰기·모델 호출·권한 거절과 조회 한도에는 즉시 재시도하지 않는다.
+async function readAgain(read, signal) {
+  signal.throwIfAborted();
+  try {
+    return await read();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!transient(error) || error.message === 'github rate limit') throw error;
+    await delay(250, undefined, { signal });
+    return read();
+  }
+}
+
+function reader(git, signal) {
+  if (!git) return;
+  return {
+    repo: git.repo,
+    base: git.base,
+    prefixes: git.prefixes,
+    snapshot: (...args) => readAgain(() => git.snapshot(...args), signal),
+    files: (...args) => readAgain(() => git.files(...args), signal),
+  };
 }
 
 // 발생 시각, 소요 시간, 횟수가 바뀌어도 동일한 근거를 재검증할 수 있다.
@@ -119,7 +166,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
   const running = new Map();
   const lookup = (issue, card, signal) => evidence(env, routes, issue, card, signal);
 
-  // 양쪽 모두 Sentry 허용 목록에 있는 Front/Server 쌍만 자동 연결한다.
+  // 발행 대상은 Sentry 매핑으로 제한한다. 별도의 공개 프로필은 비교에만 사용한다.
   function counterpart(repo) {
     const match = /^(.*\/[^/]*?)(Front|Server)$/i.exec(repo);
     if (!match) return;
@@ -132,18 +179,33 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     return repositories.sentryTarget(repo);
   }
 
+  async function related(repo, signal) {
+    const mapped = counterpart(repo);
+    return reader(
+      await readAgain(() => (mapped ? target(mapped) : repositories.sentryPeer?.(repo)), signal),
+      signal,
+    );
+  }
+
   async function accessReport(issue, card) {
     const signal = AbortSignal.timeout(45000);
     try {
       const found = await lookup(issue, card, signal);
-      const peer = counterpart(found.repo);
+      const front = /Front$/i.test(found.repo);
+      const pair = front || /Server$/i.test(found.repo);
+      const roles = pair
+        ? ['대상 저장소 · ' + (front ? 'Front' : 'Server'), '연관 저장소 · ' + (front ? 'Server' : 'Front')]
+        : ['대상 저장소', '연관 저장소'];
+      let permissions;
       const lines = await Promise.all(
-        [found.repo, peer].map(async (repo, index) => {
-          const role = index ? '연관 저장소' : '대상 저장소';
-          if (!repo) return role + ' · 매핑 없음';
+        roles.map(async (role, index) => {
           try {
-            const git = await target(repo);
-            const snap = await git.snapshot({}, signal);
+            const git = index
+              ? await related(found.repo, signal)
+              : await readAgain(() => target(found.repo), signal);
+            if (!git) return role + ' · 매핑 없음';
+            if (!index) permissions = await describePermissions(git, signal);
+            const snap = await (index ? git : reader(git, signal)).snapshot({}, signal);
             return (
               role +
               ' · 기준 ' +
@@ -161,7 +223,9 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       return [
         'Sentry 이슈·환경 일치',
         ...lines,
-        '파일 목록 조회 기준입니다. 쓰기 권한은 확인하지 않았습니다.',
+        permissions
+          ? '대상 ' + permissions + '\n실제 발행은 시도하지 않았습니다.'
+          : '파일 목록 조회 기준입니다. 쓰기 권한은 확인하지 않았습니다.',
       ].join('\n');
     } catch (error) {
       return readFailure(error);
@@ -170,8 +234,23 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
 
   async function run(thread, context, event, limited, initial, retry = false) {
     const { issue, channel, card, analysis } = context;
-    const id = thread.id;
-    const send = (text) => thread.send(text);
+    const action = event && command(event.text);
+    const status = event?.status || action === 'status';
+    const current = store.alertChat(thread.id);
+    const readOnly = current?.readOnly || context.readOnly;
+    let id = thread.id;
+    if (status && current?.readOnly && current.previousThread && store.hasAlert(current.previousThread)) {
+      const original = store.alertChat(current.previousThread);
+      if (
+        original?.issue === issue &&
+        original.channel === channel &&
+        original.environment === context.environment &&
+        original.card?.environment === card.environment
+      )
+        id = current.previousThread;
+    }
+    const send = (text) =>
+      thread.send(((id !== thread.id ? '이전 알림 작업 · <#' + id + '>\n' : '') + text).slice(0, 1950));
     const suggest = event?.suggest === true;
     async function reply(text) {
       const result = await send(text);
@@ -186,20 +265,64 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       }
       return result;
     }
-    const saved = store.get(id);
-    if (saved && (saved.sentry?.issue !== issue || saved.sentry.channel !== channel)) return;
-    const action = event && command(event.text);
+    let saved = store.get(id);
+    if (saved && (saved.sentry?.issue !== issue || saved.sentry.channel !== channel))
+      return event ? send('이 알림과 일치하는 작업을 확인할 수 없습니다.') : undefined;
     const active = running.get(id);
-    if (event?.status || action === 'status') {
+    if (status) {
       if (active) return send('진행 중 · ' + (saved?.reason ?? '코드 확인'));
+      // 자동 확인이 만료된 뒤에도 같은 브랜치와 커밋의 기존 PR을 다시 조회할 수 있다.
+      if (saved?.pending && saved.state === 'handoff') {
+        const signal = AbortSignal.timeout(18000);
+        let pr, problem;
+        try {
+          const git = await readAgain(() => target(saved.repo), signal);
+          pr = await readAgain(() => git.reconcile(saved.pending, signal), signal);
+        } catch (error) {
+          problem = failure(error, '발행 확인');
+        }
+        const latest = store.get(id);
+        if (
+          latest?.version !== saved.version ||
+          running.has(id) ||
+          latest.sentry?.issue !== issue ||
+          latest.sentry.channel !== channel
+        )
+          return send('작업 상태가 변경되어 이전 조회 결과를 적용하지 않았습니다.');
+        if (latest.pending) {
+          if (
+            latest.state !== 'handoff' ||
+            latest.pending.sha !== saved.pending.sha ||
+            latest.pending.branch !== saved.pending.branch
+          )
+            return send('작업 상태가 변경되어 이전 조회 결과를 적용하지 않았습니다.');
+          if (!pr) return send('기존 Draft PR 발행 여부 미확인 · 중복 발행하지 않았습니다.\n' + problem);
+          latest.pr = pr;
+          latest.state = 'ready';
+          latest.reason = '기존 Draft PR 발행 확인 완료';
+          delete latest.pending;
+          delete latest.poll;
+          store.save(latest);
+        }
+        saved = latest;
+      }
       if (saved?.pr && !saved.pending) {
         let result;
         try {
-          const git = await target(saved.repo);
-          result = await checkStatus(git, saved.pr.sha, AbortSignal.timeout(18000));
+          const signal = AbortSignal.timeout(18000);
+          const git = await readAgain(() => target(saved.repo), signal);
+          result = await readAgain(() => checkStatus(git, saved.pr.sha, signal), signal);
         } catch (error) {
           result = failure(error, 'CI 조회');
         }
+        const latest = store.get(id);
+        if (
+          latest?.version !== saved.version ||
+          latest.pr?.sha !== saved.pr.sha ||
+          latest.pending ||
+          running.has(id)
+        )
+          return send('조회 중 작업이 바뀌어 이전 커밋의 CI 결과를 제외했습니다.');
         return send(
           'Draft PR · ' +
             saved.pr.url +
@@ -210,7 +333,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
             (saved.state === 'ready' ? '' : '\n' + saved.reason),
         );
       }
-      if (saved?.pending) return send('Draft PR 발행 여부 확인 중 · CI 결과도 아직 확인할 수 없습니다.');
+      if (saved?.pending) return send('Draft PR 발행 여부 미확인 · CI 결과도 아직 확인할 수 없습니다.');
       const why = saved?.reason || (analysis ? '분석 완료' : '첫 알림 분석 중');
       if (/\bci\b|테스트\s*결과/iu.test(event?.text ?? ''))
         return send(
@@ -222,8 +345,13 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     if (event && !event.writer && !event.operator)
       return send('이 알림의 저장소 작업에는 기존 봇 작성자 또는 운영자 권한이 필요합니다.');
     if (event?.access && !event.skipSentry) return send(await accessReport(issue, card));
+    if (readOnly && !suggest)
+      return event
+        ? send('이 알림은 중복 발행을 막기 위해 읽기 전용입니다. 수정 제안과 PR 상태를 조회할 수 있습니다.')
+        : undefined;
+    if (!event && (context.legacyReview || current?.legacyReview)) return;
     // 제안만 요청하면 아직 시작하지 않은 자동 발행도 취소한다.
-    if (event?.noPublish && suggest) {
+    if (!readOnly && event?.noPublish && suggest) {
       if (active?.publishing) return send('이미 발행을 시작했습니다. 완료 후 결과를 이 스레드에 남깁니다.');
       active?.controller.abort();
       if (!active && !saved?.pending && !saved?.pr)
@@ -298,6 +426,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     };
     let stage = 'Sentry 상세 조회';
     let partial = '';
+    let peerReviewed = false;
     task.version++;
     task.retryable = false;
     task.transient = false;
@@ -328,8 +457,8 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       task.repo = found.repo;
       signal.throwIfAborted();
       if (task.pending) {
-        const git = await target(found.repo);
-        task.pr = await git.reconcile(task.pending, signal);
+        const git = await readAgain(() => target(found.repo), signal);
+        task.pr = await readAgain(() => git.reconcile(task.pending, signal), signal);
       } else {
         save('running', '관련 코드와 회귀 테스트 확인 중');
         stage = '코드 조사';
@@ -348,7 +477,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           mismatch: found.mismatch,
           rejection: known,
         };
-        const peer = counterpart(found.repo);
+        let peer = false;
         const inspected = { target: 0, peer: 0 };
         let contracts = [];
         // 이미 검증한 읽기 전용 구현 중 크기 한도 안의 완전한 파일만 교차 확인한다.
@@ -421,21 +550,24 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           });
         }
         let comparison, other, peerSha, peerFailure;
-        if (peer) {
-          await send('연관 저장소에서 API 요청 형식과 오류 처리 조건을 읽고 있습니다.');
-          try {
-            other = await target(peer);
+        try {
+          other = await related(found.repo, signal);
+          if (other) {
+            peer = true;
+            await send('연관 저장소에서 API 요청 형식과 오류 처리 조건을 읽고 있습니다.');
             const review = await investigate(
               other,
               true,
               '관련 API, 서버 오류 코드 정의와 검증 로직을 읽고 필수 필드와 타입, 오류 조건을 확인한다. 추측은 구분한다.',
             );
             comparison = { answer: review.answer, question: review.question, contractSources: contracts };
-          } catch (error) {
-            signal.throwIfAborted();
-            peerFailure = failure(error, '연관 저장소 확인');
-            comparison = { unavailable: peerFailure };
           }
+        } catch (error) {
+          signal.throwIfAborted();
+          peer = true;
+          task.transient = transient(error);
+          peerFailure = failure(error, '연관 저장소 확인');
+          comparison = { unavailable: peerFailure };
         }
         signal.throwIfAborted();
         if (peer)
@@ -447,15 +579,16 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         const peerNote = publicNote(
           comparison?.question ?? comparison?.answer?.split('\n').slice(1).join('\n') ?? '',
         );
+        peerReviewed = !!(inspected.peer && peerNote && !peerFailure);
         partial = [
-          peerFailure || (peerNote && '연관 저장소 확인 · ' + peerNote.slice(0, 350)),
-          known,
-          evidenceText(found).slice(0, 400),
+          peerFailure || (peerNote && '연관 저장소 확인 · ' + peerNote),
+          known && !peerReviewed ? known : '',
+          known && !peerReviewed ? evidenceText(found).split('\n')[0] : evidenceText(found).slice(0, 400),
         ]
           .filter(Boolean)
           .join('\n');
         stage = '대상 저장소 확인';
-        const git = await target(found.repo);
+        const git = await readAgain(() => target(found.repo), signal);
         const progress = () =>
           '소스 확인 · 대상 ' +
           inspected.target +
@@ -468,7 +601,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
               ? '오류와 코드를 대조해 원인과 수정 방향, 회귀 테스트를 설명한다. 연관 자료가 부족해도 직접 확인한 사실과 한계를 구분한다.'
               : changeRequest;
           output = await investigate(
-            git,
+            reader(git, signal),
             false,
             attempt
               ? request +
@@ -481,7 +614,14 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           signal.throwIfAborted();
           if (known) {
             const note = publicNote(output.question || output.answer?.split('\n').slice(1).join('\n') || '');
-            const reason = [progress(), known, peerFailure, note].filter(Boolean).join('\n');
+            const reason = [
+              progress(),
+              note ? known.split('\n').slice(0, 2).join('\n') : known,
+              peerFailure,
+              note,
+            ]
+              .filter(Boolean)
+              .join('\n');
             save('handoff', reason);
             return reply((suggest ? '수정 제안 · ' : 'Draft PR 보류 · ') + reason);
           }
@@ -495,7 +635,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
             const proposal = missing.length
               ? missing.join(', ') + ' 수집을 보완하고 민감정보 제외 테스트를 추가하세요.'
               : '요청 추적 ID 연동과 재현 테스트를 보완하세요.';
-            task.retryable = !event && !task.pr;
+            task.retryable = !event && !task.pr && (!peerFailure || task.transient);
             const reason = [
               progress(),
               peerFailure || publicNote(comparison?.question ?? '').slice(0, 200),
@@ -549,6 +689,11 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         if (signature(latest) !== task.signature) throw new Error('evidence');
         signal.throwIfAborted();
         stage = 'GitHub 발행';
+        const ensureCurrent = () => {
+          if (!store.isCurrentGroup(id, channel) || store.alertChat(id)?.readOnly)
+            throw new Error('old thread');
+        };
+        ensureCurrent();
         job.publishing = true;
         delete task.poll;
         save('running', '변경 범위와 원문 확인 완료 · Draft PR 발행 중');
@@ -562,6 +707,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
             signal.throwIfAborted();
             if (pending) task.pending = pending;
             store.save(task);
+            ensureCurrent();
           },
           summary,
         );
@@ -582,13 +728,36 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         : task.pending
           ? reasons['publication uncertain']
           : [failure(error, stage), partial].filter(Boolean).join('\n');
-      task.transient =
-        error.name === 'TimeoutError' ||
-        /^(github (5..|rate limit)|sentry (offline|rate)|fetch failed)$/.test(error.message);
-      task.retryable = !event && !job.publishing && !task.pending && !task.pr && !controller.signal.aborted;
+      task.transient ||= transient(error);
+      task.retryable =
+        !event &&
+        !job.publishing &&
+        !task.pending &&
+        !task.pr &&
+        !controller.signal.aborted &&
+        ![
+          'unknown repo',
+          'app required',
+          'missing profile',
+          'missing installation repo',
+          'archived repo',
+          'invalid base',
+          'github 403',
+          'github 401',
+          'github 404',
+          'repository list',
+          'peer unavailable',
+          'old thread',
+        ].includes(error.message);
       save(controller.signal.aborted ? 'stopped' : 'handoff', reason);
-      if (!controller.signal.aborted)
-        return reply((suggest ? '수정 제안 보류 · ' : 'Draft PR 보류 · ') + reason);
+      if (!controller.signal.aborted) {
+        const title = suggest
+          ? peerReviewed && partial
+            ? '수정 제안 · 일부 조회 성공'
+            : '수정 제안 보류'
+          : 'Draft PR 보류';
+        return reply(title + ' · ' + reason);
+      }
     } finally {
       if (running.get(id) === job) running.delete(id);
     }

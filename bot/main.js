@@ -236,13 +236,16 @@ client.once(Events.ClientReady, async () => {
 client.on(Events.MessageCreate, async (message) => {
   if (!root) return;
   try {
-    if (
-      message.author?.bot ||
-      (message.channel.isThread() && message.channel.parentId !== config.channel) ||
-      (message.channelId !== config.channel &&
-        (sentryConfig?.channels.has(message.channelId) || sentryConfig?.production.has(message.channelId)))
-    )
+    if (message.author?.bot) return await handleSentry(message);
+    const thread = message.channel.isThread();
+    const parent = thread ? message.channel.parentId : message.channelId;
+    const alertChannel = sentryConfig?.channels.has(parent) || sentryConfig?.production.has(parent);
+    // 작업·알림 겸용 채널에서는 수신 기록이 있는 스레드와 해당 카드 답장만 알림으로 연결한다.
+    const reference = message.reference;
+    const alertId = thread ? message.channelId : reference?.channelId === parent && reference.messageId;
+    if (alertChannel && (parent !== config.channel || (alertId && store.hasAlert(alertId))))
       return await handleSentry(message);
+    if (parent !== config.channel) return;
     await tasks.receive(inbound(message, config));
   } catch {
     console.error('Discord task processing failed');

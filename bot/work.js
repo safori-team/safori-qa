@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { allowed } from './github.js';
+import { allowed, describePermissions } from './github.js';
 import { answerDocuments } from './documents.js';
 import { runWorkflow } from './workflow.js';
 import { scrub } from './policy.js';
@@ -91,9 +91,11 @@ export function createWorker({ models, git, verify, publishEnabled }) {
       return 'GitHub 저장소가 연결되지 않았습니다\nTASK_ORG 또는 TASK_REPOSITORY 설정을 확인해 주세요';
     if (action === 'access') {
       const snapshot = await git.snapshot(task, signal);
+      const permissions = await describePermissions(git, signal);
       return [
         git.repo + ' · ' + (task.pr?.branch || git.base) + ' · ' + snapshot.sha.slice(0, 8),
         'GitHub 파일 목록 조회 성공 · 허용된 파일 ' + snapshot.entries.length + '개',
+        ...(permissions ? [permissions + ' · 실제 발행 미시도'] : []),
         canWrite ? '이 스레드에서 변경 요청 가능' : '이 스레드에서 조회와 수정안 요청 가능',
         verify ? '격리 검증 설정 있음' : '격리 검증 미설정 · 코드 조사와 수정안 제시 가능',
         publishEnabled ? '저장소 Draft PR 발행 설정 켜짐' : '저장소 Draft PR 발행 설정 꺼짐',

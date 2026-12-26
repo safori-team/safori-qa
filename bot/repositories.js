@@ -92,6 +92,7 @@ export function selectRepo(entries, org, text, pinned, profiles) {
 export function registry(env, models, load = discover) {
   if (!env.TASK_ORG || !safeName.test(env.TASK_ORG)) throw new Error('invalid org');
   const profiles = JSON.parse(env.TASK_REPOSITORIES || '{}');
+  const sentryRepos = new Set(Object.values(JSON.parse(env.DISCORD_SENTRY_DRAFT_REPOS || '{}')));
   const profilesOnly = env.TASK_PROFILE_ONLY === 'true';
   if (profilesOnly && !Object.keys(profiles).length) throw new Error('repository profiles required');
   let cache,
@@ -209,6 +210,8 @@ export function registry(env, models, load = discover) {
   }
   async function target(repo, action) {
     const item = (await list()).find((r) => r.full === repo);
+    if (action === 'sentry-peer' && (!item || item.private !== false || item.archived))
+      throw new Error('peer unavailable');
     if (!item) throw new Error('unknown repo');
     const cfg = profiles[repo] ?? {};
     const base = cfg.base ?? item.base;
@@ -227,7 +230,7 @@ export function registry(env, models, load = discover) {
       TASK_TEST_IMAGE: cfg.image,
     };
     const git = await github(options);
-    const verify = item.archived ? null : dockerVerifier(options);
+    const verify = item.archived || action === 'sentry-peer' ? null : dockerVerifier(options);
     const publishEnabled = !!(
       verify &&
       env.GITHUB_APP_ID &&
@@ -249,10 +252,53 @@ export function registry(env, models, load = discover) {
   }
   // 알림 전용 발행은 앱 설치 목록과 기존 프로필의 교집합에만 허용한다.
   async function sentryTarget(repo) {
+    if (!env.GITHUB_APP_ID) throw new Error('app required');
+    if (!Object.hasOwn(profiles, repo)) throw new Error('missing profile');
     const item = (await list()).find((entry) => entry.full === repo);
-    if (!env.GITHUB_APP_ID || !item || item.archived || !Object.hasOwn(profiles, repo))
-      throw new Error('unknown repo');
+    if (!item) throw new Error('missing installation repo');
+    if (item.archived) throw new Error('archived repo');
     return (await target(repo, 'change')).git;
   }
-  return { list, select, readTargets, target, sentryTarget, work, mentions, choices };
+  // 매핑된 대상 저장소가 없어도 공개된 상대편의 API 계약은 조사할 수 있다.
+  // 일반 채널의 공개 읽기 예외는 여기로 가져오지 않는다.
+  async function sentryPeer(repo) {
+    if (typeof repo !== 'string' || !sentryRepos.has(repo) || !repo.startsWith(env.TASK_ORG + '/')) return;
+    const match = /^([\w.-]+\/[\w.-]*?)(Front|Server)$/i.exec(repo);
+    if (!match) return;
+    const name = lower(match[1]) + (lower(match[2]) === 'front' ? 'server' : 'front');
+    const candidates = Object.keys(profiles).filter((full) => lower(full) === name);
+    if (!candidates.length) return;
+    const [peer] = candidates;
+    const cfg = profiles[peer];
+    if (candidates.length !== 1 || !cfg || typeof cfg !== 'object' || Array.isArray(cfg))
+      throw new Error('peer unavailable');
+    let git;
+    try {
+      ({ git } = await target(peer, 'sentry-peer'));
+    } catch (error) {
+      if (['repository list', 'app required', 'invalid base'].includes(error.message))
+        throw new Error('peer unavailable');
+      throw error;
+    }
+    // 발행·PR 조회 도구를 제외하고 이 기준 브랜치에서 필터를 통과한 파일만 읽는다.
+    const snapshots = new WeakMap();
+    return {
+      repo: git.repo,
+      base: git.base,
+      prefixes: [...git.prefixes],
+      async snapshot(_task, signal) {
+        const current = await git.snapshot({}, signal);
+        const view = { sha: current.sha, entries: current.entries.map(({ path }) => ({ path })) };
+        snapshots.set(view, current);
+        return view;
+      },
+      async files(view, paths, signal) {
+        const current = snapshots.get(view);
+        if (!current) throw new Error('file selection');
+        return git.files(current, paths, signal);
+      },
+    };
+  }
+
+  return { list, select, readTargets, target, sentryTarget, sentryPeer, work, mentions, choices };
 }
