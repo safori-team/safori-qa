@@ -5,7 +5,7 @@ import { errorDefinition, runWorkflow } from './workflow.js';
 import { editFiles } from './work.js';
 import { sentryEvidence, readFailure, evidenceText, rejectionReport } from './sentry-query.js';
 export { sentryEvidence } from './sentry-query.js';
-import { checkStatus, checksEnabled } from './sentry-report.js';
+import { checkStatus, checksEnabled, requestCheckReport } from './sentry-report.js';
 import { investigateLogin, loginCase, testDraftRequest } from './sentry-login.js';
 import { command, scrub } from './policy.js';
 
@@ -237,7 +237,8 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
   async function run(thread, context, event, limited, initial, retry = false) {
     const { issue, channel, card, analysis } = context;
     const action = event && command(event.text);
-    const status = event?.status || action === 'status';
+    const watch = event && requestCheckReport(event.text);
+    const status = watch || event?.status || action === 'status';
     const current = store.alertChat(thread.id);
     const readOnly = current?.readOnly || context.readOnly;
     let id = thread.id;
@@ -255,24 +256,25 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       thread.send(((id !== thread.id ? '이전 알림 작업 · <#' + id + '>\n' : '') + text).slice(0, 1950));
     const suggest = event?.suggest === true;
     const testDraft = event && testDraftRequest(event.text);
-    if (
-      testDraft &&
-      (!event.writer ||
-        !event.mentioned ||
-        event.implicit ||
-        event.mentionsOthers ||
-        event.noPublish ||
-        suggest)
-    )
-      return send('테스트 발행은 등록된 작성자가 원문 또는 현재 스레드에서 봇만 멘션해 요청할 수 있습니다.');
-    async function reply(text) {
+    if (testDraft || watch) {
+      if (!event.writer && !event.operator)
+        return send('이 요청은 등록된 작성자 또는 Sentry 운영자만 할 수 있습니다.');
+      if (!event.mentioned || event.implicit || event.mentionsOthers || event.noPublish || suggest)
+        return send('원문 또는 현재 스레드에서 봇만 멘션해 요청해 주세요.');
+      if (watch && (readOnly || id !== thread.id))
+        return send('읽기 전용 스레드입니다. “CI 결과 확인해줘”로 현재 상태를 조회할 수 있습니다.');
+    }
+    async function reply(text, review) {
       const result = await send(text);
       // 진행 문구는 제외하고 공개한 최종 답변만 다음 질문에 사용한다.
       if (suggest && event.actor) {
         const history = store.alertChat(id, event.actor) ?? [];
         store.saveAlertChat(
           id,
-          [...history, { request: scrub(event.text).slice(0, 500), answer: text.slice(0, 1050) }].slice(-4),
+          [
+            ...history,
+            { request: scrub(event.text).slice(0, 500), answer: text.slice(0, 1050), review },
+          ].slice(-4),
           event.actor,
         );
       }
@@ -320,6 +322,20 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         saved = latest;
       }
       if (saved?.pr && !saved.pending) {
+        if (watch && saved.state === 'ready' && (checksEnabled(env) || env.SENTRY_REPORT_CHECKS == null)) {
+          if (saved.poll?.sha === saved.pr.sha && saved.poll.done && saved.poll.note)
+            return send(saved.poll.note + ' · ' + saved.pr.sha.slice(0, 8) + ' · ' + saved.pr.url);
+          if (!checksEnabled(env) && saved.sentry.watchSha !== saved.pr.sha) {
+            saved.sentry.watchSha = saved.pr.sha;
+            store.save(saved);
+          }
+          return send(
+            '이 PR의 현재 커밋만 추적합니다. CI 완료 또는 자동 확인 종료 시 알려드립니다. · ' +
+              saved.pr.sha.slice(0, 8) +
+              ' · ' +
+              saved.pr.url,
+          );
+        }
         let result;
         try {
           const signal = AbortSignal.timeout(18000);
@@ -337,7 +353,8 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         )
           return send('조회 중 작업이 바뀌어 이전 커밋의 CI 결과를 제외했습니다.');
         return send(
-          'Draft PR · ' +
+          (watch ? 'CI 자동 보고를 신청할 수 없어 현재 결과만 조회했습니다.\n' : '') +
+            'Draft PR · ' +
             saved.pr.url +
             '\n' +
             result +
@@ -442,6 +459,15 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       return;
     if (saved && !event && !retry) return;
     if (!suggest && saved?.pr && !saved.pending && !event?.writer) return send('Draft PR · ' + saved.pr.url);
+    // Sentry 운영자는 같은 스레드에서 본인이 확인한 고정 제안만 재시도할 수 있다.
+    // 일반 변경 지시나 사용자 입력을 테스트 코드로 사용하지 않는다.
+    const operatorRetry = testDraft && !event.writer && !saved?.pending;
+    const version = saved?.version ?? 0;
+    const prior = operatorRetry && event.actor && store.alertChat(id, event.actor)?.at(-1)?.review;
+    const reviewAgain =
+      '먼저 이 스레드에서 “수정 제안해줘”로 최신 제안을 확인한 뒤 같은 테스트를 요청해 주세요.';
+    if (operatorRetry && (!prior || prior.version !== version || !(prior.until > Date.now())))
+      return send(reviewAgain);
     if (!analysis && !suggest && !context.failed && !event)
       return send('이벤트 분석이 끝나면 자동으로 코드 조사를 진행합니다.');
     const controller = new AbortController();
@@ -480,7 +506,11 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       store.record(id, { artifact, head: snapshot.sha, paths, tests: 'repository-ci' });
       if (other && (await other.snapshot({}, signal)).sha !== peerSha) throw new Error('changed base');
       const latest = await lookup(issue, card, signal);
-      if (signature(latest) !== task.signature) throw new Error('evidence');
+      if (
+        signature(latest) !== task.signature ||
+        (operatorRetry && (latest.details?.occurredAt !== prior.occurredAt || prior.until <= Date.now()))
+      )
+        throw new Error('evidence');
       signal.throwIfAborted();
       stage = 'GitHub 발행';
       const ensureCurrent = () => {
@@ -533,6 +563,15 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         task.pr = await readAgain(() => git.reconcile(task.pending, signal), signal);
       } else if (loginCase(found, card)) {
         save('running', '로그인 명세와 회귀 테스트 확인 중');
+        const allowTest =
+          !readOnly &&
+          !event?.skipSentry &&
+          !event?.noPublish &&
+          !event?.implicit &&
+          !event?.mentionsOthers &&
+          !saved?.pending &&
+          !saved?.pr;
+        const reviewedByOperator = allowTest && suggest && event.operator && !event.writer;
         const { front, server, ready, report } = await investigateLogin({
           found,
           card,
@@ -541,10 +580,32 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           signal,
           failure,
           previous: saved?.pr,
-          allowTest: !readOnly && !event?.skipSentry,
+          allowTest,
+          reviewedByOperator,
           showChecks: checksEnabled(env),
         });
         signal.throwIfAborted();
+        const proof =
+          ready &&
+          createHash('sha256')
+            .update(
+              JSON.stringify([
+                id,
+                issue,
+                channel,
+                card.environment,
+                task.signature,
+                found.details.occurredAt,
+                front.snapshot.sha,
+                server.snapshot.sha,
+                front.plan.changes,
+              ]),
+            )
+            .digest('hex');
+        if (operatorRetry && (prior.proof !== proof || prior.until <= Date.now())) {
+          save('handoff', reviewAgain);
+          return reply('제안 확인 이후 근거가 달라졌거나 확인 시간이 지났습니다. ' + reviewAgain);
+        }
         if (!testDraft || !ready || task.pr) {
           task.retryable = !event;
           const reason =
@@ -554,7 +615,11 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
               ? '\n발행 조건 미충족 · 검토한 앱·서버 코드와 dev 테스트 원본이 모두 일치해야 합니다.'
               : '');
           save('handoff', reason);
-          return reply(reason);
+          const review =
+            reviewedByOperator && ready
+              ? { proof, version, occurredAt: found.details.occurredAt, until: Date.now() + 15 * 60000 }
+              : undefined;
+          return reply(reason, review);
         }
         task.sentry.testOnly = true;
         await publishChanges(
@@ -839,7 +904,9 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
           task.pr.url +
           (checksEnabled(env)
             ? '\nCI 완료 여부를 이 스레드에서 자동 확인합니다.'
-            : '\nCI 자동 보고 꺼짐 · 멘션으로 CI 상태를 조회할 수 있습니다.'),
+            : env.SENTRY_REPORT_CHECKS != null
+              ? '\nCI 자동 보고 꺼짐 · “CI 결과 확인해줘”로 조회할 수 있습니다.'
+              : '\n“CI 끝나면 알려줘”로 이 커밋의 결과만 구독할 수 있습니다.'),
       );
     } catch (error) {
       const reason = controller.signal.aborted

@@ -4,7 +4,8 @@ import test from 'node:test';
 import { github } from '../github.js';
 import { sentryDiscord, sentryDiscordSettings } from '../sentry-discord.js';
 import { createSentryDrafts } from '../sentry-drafts.js';
-import { sentryReporter } from '../sentry-report.js';
+import { planLoginTest } from '../sentry-login-test.js';
+import { sentryReporter, checksEnabled } from '../sentry-report.js';
 import { openStore } from '../store.js';
 
 const channel = '20000000000000001';
@@ -19,6 +20,7 @@ const base = 'cdc87666' + 'a'.repeat(32);
 const peer = '6f130227' + 'b'.repeat(32);
 const head = 'c'.repeat(40);
 const command = '테스트 전용 Draft PR 올려줘';
+const operator = { author: { id: 'ops' } };
 const env = {
   TASK_ORG: 'safori-team',
   TASK_REPOSITORY: repo,
@@ -34,7 +36,8 @@ const env = {
   DISCORD_SENTRY_DRAFT_REPOS: JSON.stringify({ app: repo }),
 };
 
-async function fixture(t) {
+async function fixture(t, overrides = {}) {
+  const settings = { ...env, ...overrides };
   const store = openStore(':memory:');
   t.after(() => store.close());
   const sent = [],
@@ -56,6 +59,8 @@ async function fixture(t) {
     blob,
     source: mockTest,
     base,
+    snapshotBase: base,
+    peer,
     checkHead: head,
     modelCalls: 0,
     serverReads: 0,
@@ -76,7 +81,7 @@ async function fixture(t) {
     if (url === '/git/blobs/' + state.blob) return { content: Buffer.from(state.source).toString('base64') };
     if (url === '/git/ref/heads/dev') return { object: { sha: state.base } };
     if (url === '/git/ref/heads/' + pr.head.ref) return { object: { sha: head } };
-    if (url === '/git/commits/' + base) return { tree: { sha: 'original' } };
+    if (url === '/git/commits/' + state.snapshotBase) return { tree: { sha: 'original' } };
     if (url === '/git/trees') return { sha: 'modified' };
     if (url === '/git/commits') return { sha: head };
     if (url === '/git/refs') return {};
@@ -97,8 +102,8 @@ async function fixture(t) {
   }
   const git = await github(env, api, async () => ({ slug: 'safori-bot', owner: { login: env.TASK_ORG } }));
   git.snapshot = async () => ({
-    sha: base,
-    baseSha: base,
+    sha: state.snapshotBase,
+    baseSha: state.snapshotBase,
     entries: [{ path, sha: state.blob }],
     login: state.front,
   });
@@ -112,7 +117,7 @@ async function fixture(t) {
       repo: 'safori-team/SAFORI-Server',
       snapshot: async () => {
         state.serverReads++;
-        const sha = state.changePeer && state.serverReads > 2 ? head : peer;
+        const sha = state.changePeer && state.serverReads > 2 ? head : state.peer;
         return { sha, entries: [], login: state.server };
       },
     }),
@@ -125,7 +130,7 @@ async function fixture(t) {
     },
   };
   const drafts = createSentryDrafts({
-    env,
+    env: settings,
     store,
     models,
     repositories,
@@ -155,7 +160,7 @@ async function fixture(t) {
     store,
     drafts,
     models,
-    access: { users: ['writer', 'ops'], writers: ['writer'], operators: ['ops'] },
+    access: { users: ['writer', 'ops', 'ops2'], writers: ['writer'], operators: ['ops', 'ops2'] },
     readGrafana: async () => 'Grafana 조회 성공 · 활성 알림 없음',
     readHttp: async () => 'Grafana Tempo · alpha · 최근 1시간',
   });
@@ -209,7 +214,13 @@ async function fixture(t) {
       mentions: { users: new Map([['42', { id: '42' }]]) },
       ...patch,
     });
-  const tick = sentryReporter({ store, drafts, enabled: true, resolveThread: async (id) => threads.get(id) });
+  const tick = sentryReporter({
+    store,
+    drafts,
+    enabled: checksEnabled(settings),
+    allowWatch: settings.SENTRY_REPORT_CHECKS == null,
+    resolveThread: async (id) => threads.get(id),
+  });
   await alert();
   return { state, store, git, sent, writes, checks, events, threads, card, alert, ask, tick };
 }
@@ -329,6 +340,83 @@ test('운영자 단독 권한, 멘션 누락, 타인 멘션, 채널 추정, 다�
   assert.equal(f.writes.filter((x) => x.url === '/pulls').length, 1);
 });
 
+for (const request of ['수정 제안해줘', '각 repo에 접근할 수 있는 권한을 줬던거 같은데? 수정 제안해줘']) {
+  test('운영자 본인이 확인한 로그인 테스트만 한 번 발행한다 · ' + request, async (t) => {
+    const f = await fixture(t);
+    await f.ask(request, operator);
+    assert.match(f.sent.at(-1), /401만 실행/);
+    assert.equal(f.writes.length, 0);
+    const edit = planLoginTest(path, mockTest, f.state.details);
+    await f.ask(command, operator);
+    assert.deepEqual(
+      f.writes.map((entry) => entry.url),
+      ['/git/trees', '/git/commits', '/git/refs', '/pulls'],
+    );
+    assert.deepEqual(f.writes[0].data.tree, [
+      { path, mode: '100644', type: 'blob', content: mockTest.replace(edit.before, () => edit.after) },
+    ]);
+    assert.equal(f.writes[3].data.draft, true);
+    const saved = f.store.get(origin);
+    assert.equal(saved.sentry.testOnly, true);
+    assert.equal(saved.pr.sha, head);
+    await f.ask(command, operator);
+    await f.ask('앱 코드도 수정해줘', operator);
+    assert.deepEqual(f.store.get(origin).pr, saved.pr);
+    assert.equal(f.writes.length, 4);
+    assert.equal(f.state.modelCalls, 0);
+  });
+}
+
+test('운영자가 확인한 제안은 15분 뒤 만료되며 같은 스레드에서 다시 확인하면 발행할 수 있다', async (t) => {
+  const f = await fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await f.ask('수정 제안해줘', operator);
+  now += 15 * 60000;
+  await f.ask(command, operator);
+  assert.equal(f.writes.length, 0);
+  await f.ask('수정 제안해줘', operator);
+  await f.ask(command, operator);
+  assert.equal(f.writes.filter((x) => x.url === '/pulls').length, 1);
+});
+
+test('운영자는 같은 스레드의 다른 운영자나 작성자가 받은 제안을 발행할 수 없다', async (t) => {
+  const f = await fixture(t);
+  for (const id of ['writer', 'ops2']) {
+    await f.ask('수정 제안해줘', { author: { id } });
+    assert.match(f.sent.at(-1), /401만 실행/);
+    await f.ask(command, operator);
+    assert.equal(f.writes.length, 0, id);
+    assert.equal(f.store.get(origin).pr, undefined, id);
+  }
+});
+
+test('운영자 제안 이후 이벤트나 검토 커밋이 바뀌거나 작업이 중단되면 새 제안 없이 발행하지 않는다', async (t) => {
+  const changes = {
+    '다른 빌드': (f) => (f.state.details.build = '48'),
+    '다른 발생 시각': (f) => (f.state.details.occurredAt = '2026-12-23T00:02:00Z'),
+    '최종 조회 중 재발': (f) =>
+      (f.state.onRecheck = () => (f.state.details.occurredAt = '2026-12-23T00:03:00Z')),
+    '다른 API': (f) => (f.state.details.path = '/v1/api/auth/sign-up'),
+    // 발행 시점의 기준 브랜치와 스냅샷은 서로 일치하되, 제안 때의 커밋과 다르다.
+    'Front 기준 변경': (f) => {
+      f.state.base = f.state.snapshotBase = 'd'.repeat(40);
+    },
+    'Server 기준 변경': (f) => (f.state.peer = 'e'.repeat(40)),
+    '작업 중단': (f) => f.ask('중단', operator),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const f = await fixture(t);
+    await f.ask('수정 제안해줘', operator);
+    assert.match(f.sent.at(-1), /401만 실행/);
+    await change(f);
+    await f.ask(command, operator);
+    assert.equal(f.writes.length, 0, name);
+    assert.equal(f.store.get(origin).pr, undefined, name);
+    assert.equal(f.state.modelCalls, 0, name);
+  }
+});
+
 test('PR이 있는 스레드가 교체되면 이전·재발 스레드에서 새 발행 없이 같은 CI만 조회한다', async (t) => {
   const f = await fixture(t);
   await f.ask();
@@ -396,4 +484,39 @@ test('발행 응답이 사라지면 동일 PR을 복구하고 다른 커밋의 C
   assert.match(f.sent.at(-1), /검사 대상 커밋/);
   assert.doesNotMatch(f.sent.at(-1), /CI 통과/);
   assert.equal(f.writes.length, 4);
+});
+
+test('전역 보고가 꺼졌을 때 운영자가 직접 신청한 이번 PR의 CI 결과만 한 번 알린다', async (t) => {
+  const f = await fixture(t, { REPORT_CHECKS: 'false' });
+  await f.ask('수정 제안해줘', operator);
+  assert.match(f.sent.at(-1), /15분 안에/);
+  await f.ask(command, operator);
+  assert.match(f.sent.at(-1), /CI 끝나면 알려줘/);
+  await f.ask('CI 끝나면 알려줘', { author: { id: 'guest' } });
+  await f.tick();
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.store.get(origin).sentry.watchSha, undefined);
+  await f.ask('CI 끝나면 알려줘', operator);
+  assert.match(f.sent.at(-1), /현재 커밋만 추적/);
+  assert.equal(f.store.get(origin).sentry.watchSha, head);
+  await f.tick();
+  await f.tick();
+  assert.match(f.sent.at(-1), /CI 통과.*cccccccc/);
+  await f.ask('CI 끝나면 알려줘', operator);
+  assert.match(f.sent.at(-1), /CI 통과.*cccccccc/);
+  assert.equal(f.checks.length, 1);
+  assert.equal(f.writes.length, 4);
+});
+
+test('Sentry 자동 보고를 명시적으로 끄면 구독 요청은 일회성 조회만 하고 이전 구독도 중단한다', async (t) => {
+  const f = await fixture(t, { SENTRY_REPORT_CHECKS: 'false', REPORT_CHECKS: 'true' });
+  await f.ask();
+  await f.ask('CI 끝나면 알려줘', operator);
+  assert.match(f.sent.at(-1), /현재 결과만 조회.*[\s\S]*CI 통과/);
+  const task = f.store.get(origin);
+  assert.equal(task.sentry.watchSha, undefined);
+  task.sentry.watchSha = head;
+  f.store.save(task);
+  await f.tick();
+  assert.equal(f.checks.length, 1);
 });

@@ -1,6 +1,10 @@
 // 조회만 재시도한다. 응답이 유실된 PR을 다시 만들거나 다른 head의 CI를 보고하지 않는다.
 export const checksEnabled = (env) => (env.SENTRY_REPORT_CHECKS ?? env.REPORT_CHECKS ?? 'true') === 'true';
 
+export function requestCheckReport(text) {
+  return typeof text === 'string' && /^CI[ \t]+끝나면[ \t]+알려[ \t]*줘[.!]?$/iu.test(text.trim());
+}
+
 export async function checkStatus(git, sha, signal) {
   let progress;
   const result = await git.checks(sha, signal, (status) => {
@@ -9,18 +13,22 @@ export async function checkStatus(git, sha, signal) {
   return 'CI ' + (result || progress?.message || '결과 미확정 · 실행 전이거나 진행 중 또는 일부만 조회됨');
 }
 
-export function sentryReporter({ store, resolveThread, drafts, enabled, now = Date.now }) {
+export function sentryReporter({ store, resolveThread, drafts, enabled, allowWatch = true, now = Date.now }) {
   let busy = false;
+  const watching = (job) => enabled || (allowWatch && job.pr?.sha && job.sentry?.watchSha === job.pr.sha);
   async function inspect(job) {
     const id = job.thread;
     const marker = job.pending?.sha || job.pr?.sha;
     const current = () => {
       const item = store.get(id);
       if (
-        item?.version !== job.version ||
-        item?.state === 'running' ||
-        item?.state === 'stopped' ||
-        item?.state === 'done' ||
+        !item ||
+        item.version !== job.version ||
+        item.state === 'running' ||
+        item.state === 'stopped' ||
+        item.state === 'done' ||
+        (item.poll?.sha === marker && item.poll.done) ||
+        (!job.pending && (!watching(item) || item.repo !== job.repo || item.pr?.number !== job.pr?.number)) ||
         (item.pending?.sha || item.pr?.sha) !== marker
       )
         return;
@@ -71,6 +79,7 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, now = Da
     }
     // 커밋마다 최초 진행 현황과 최종 결과만 보낸다. 미등록과 일시적인 조회 실패는 계속 추적한다.
     if (progress) poll.note = 'CI ' + progress.message;
+    if (task.poll?.sha === marker && task.poll.progressSent) poll.progressSent = true;
     if (note || (progress?.active && !poll.progressSent)) {
       await thread.send(
         (note || poll.note) + ' · ' + marker.slice(0, 8) + (job.pending ? '' : ' · ' + job.pr.url),
@@ -89,7 +98,7 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, now = Da
     busy = true;
     try {
       for (const job of store.sentryJobs()) {
-        if (!job.pending && !enabled) continue;
+        if (!job.pending && !watching(job)) continue;
         try {
           await inspect(job);
         } catch {

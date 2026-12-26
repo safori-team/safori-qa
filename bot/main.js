@@ -139,6 +139,7 @@ client.once(Events.ClientReady, async () => {
       drafts,
       store,
       enabled: checksEnabled(env),
+      allowWatch: env.SENTRY_REPORT_CHECKS == null,
       resolveThread: async (id, sentry) => {
         const context = store.alertChat(id);
         if (

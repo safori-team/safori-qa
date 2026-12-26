@@ -69,6 +69,7 @@ export async function investigateLogin({
   failure,
   previous,
   allowTest = true,
+  reviewedByOperator = false,
   showChecks = true,
 }) {
   const d = found.details;
@@ -164,12 +165,14 @@ export async function investigateLogin({
         ? '테스트 원본이 변경되어 자동 편집을 보류했습니다.'
         : '추가로 필요한 테스트를 특정하지 못해 변경안을 만들지 않았습니다.',
     d.code === '4052' &&
-      '인증 로직은 유지합니다. 알파에 등록된 테스트 계정으로 재현되면 앱이 접속한 서버와 계정이 등록된 환경부터 대조하세요.',
+      '인증 로직은 유지합니다. 등록된 테스트 계정으로 재현되면 앱이 접속한 서버와 계정이 등록된 환경부터 대조하세요.',
     previous?.url
       ? '기존 Draft PR · ' + previous.url
       : ready &&
         allowTest &&
-        '작성자가 “테스트 전용 Draft PR 올려줘”라고 요청하면 테스트만 발행합니다.' +
+        (reviewedByOperator
+          ? '15분 안에 “테스트 전용 Draft PR 올려줘”라고 답하면 방금 확인한 테스트만 발행합니다.'
+          : '등록된 작성자는 “테스트 전용 Draft PR 올려줘”로 요청할 수 있습니다. 운영자는 먼저 “수정 제안해줘”로 제안을 확인하세요.') +
           (showChecks ? ' CI 결과도 이 스레드에 알립니다.' : ''),
     ...errors,
     '',

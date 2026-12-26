@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { github } from '../github.js';
-import { checkStatus, sentryReporter } from '../sentry-report.js';
+import { checkStatus, requestCheckReport, sentryReporter } from '../sentry-report.js';
 import { openStore } from '../store.js';
 
 const sha = 'a'.repeat(40);
@@ -66,7 +66,7 @@ test('완료된 검사의 건너뜀·중립을 실패와 구분하고 미실행�
   );
 });
 
-function reporter(t, poll) {
+function reporter(t, poll, enabled = true) {
   const store = openStore(':memory:');
   t.after(() => store.close());
   const thread = 'alert';
@@ -76,22 +76,35 @@ function reporter(t, poll) {
     sentry: { issue: '123' },
     state: 'ready',
     repo: env.TASK_REPOSITORY,
-    pr: { sha, url: 'https://github.com/org/Front/pull/12' },
+    pr: { number: 12, sha, url: 'https://github.com/org/Front/pull/12' },
     poll,
   };
   store.save(job);
-  const sent = [];
+  const sent = [],
+    reads = [];
   let now = Date.now(),
     response;
   const tick = sentryReporter({
     store,
-    enabled: true,
+    enabled,
     now: () => now,
     resolveThread: async () => ({ send: async (text) => sent.push(text) }),
-    drafts: { target: () => github(env, async () => response) },
+    drafts: {
+      target: () =>
+        github(env, async (path) => {
+          reads.push(path);
+          return typeof response === 'function' ? response() : response;
+        }),
+    },
   });
   return {
     sent,
+    reads,
+    update(change) {
+      const item = store.get(thread);
+      change(item);
+      store.save(item);
+    },
     poll: () => store.get(thread).poll,
     async check(value) {
       response = value;
@@ -100,6 +113,93 @@ function reporter(t, poll) {
     },
   };
 }
+
+test('완료 보고는 명시적인 한 줄 요청에만 해당하며 상태 질문·인용·부정문은 제외한다', () => {
+  for (const text of ['CI 끝나면 알려줘', ' ci  끝나면 알려 줘! ', 'CI 끝나면 알려줘.'])
+    assert.equal(requestCheckReport(text), true);
+  for (const text of [
+    undefined,
+    ['CI 끝나면 알려줘'],
+    'CI 상태 알려줘',
+    'CI 끝나면 알려줘?',
+    'CI 끝나면 알려주지 마',
+    '다른 PR CI 끝나면 알려줘',
+    'CI 끝나면 알려줘 그리고 수정해줘',
+    'CI 끝나면 알려줘\n발행해줘',
+    '> CI 끝나면 알려줘',
+    '"CI 끝나면 알려줘"',
+    'CI\n끝나면 알려줘',
+  ])
+    assert.equal(requestCheckReport(text), false);
+});
+
+test('전역 보고가 꺼져도 구독한 PR 커밋만 진행과 완료를 각각 한 번 보고한다', async (t) => {
+  const f = reporter(t, undefined, false);
+  await f.check(runs('success'));
+  f.update((item) => {
+    item.sentry.watchSha = 'other';
+  });
+  await f.check(runs('success'));
+  assert.equal(f.reads.length, 0);
+  f.update((item) => {
+    item.sentry.watchSha = sha;
+  });
+  await f.check(runs('queued'));
+  await f.check(runs('in_progress'));
+  await f.check(runs('success'));
+  await f.check(runs('success'));
+  assert.deepEqual(f.reads, Array(3).fill('/commits/' + sha + '/check-runs?per_page=100'));
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[0], /CI 진행 중.*aaaaaaaa/);
+  assert.match(f.sent[1], /CI 통과.*aaaaaaaa/);
+  assert.equal(f.poll().done, true);
+});
+
+test('구독 직후 안내한 진행 상태는 반복하지 않고 다음 커밋으로 구독을 넘기지 않는다', async (t) => {
+  const f = reporter(t, { sha, progressSent: true, attempts: 0 }, false);
+  f.update((item) => {
+    item.sentry.watchSha = sha;
+  });
+  await f.check(runs('in_progress'));
+  f.update((item) => {
+    item.pr.sha = 'b'.repeat(40);
+  });
+  await f.check(runs('success'));
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.sent.length, 0);
+});
+
+test('조회 중 구독·대상·작업 상태가 바뀌면 이전 응답을 보내거나 저장하지 않는다', async (t) => {
+  for (const change of [
+    (item) => {
+      delete item.sentry.watchSha;
+    },
+    (item) => {
+      item.pr.sha = 'new';
+    },
+    (item) => {
+      item.pr.number = 13;
+    },
+    (item) => {
+      item.state = 'stopped';
+    },
+    (item) => {
+      item.poll = { sha, done: true, note: '기존 결과' };
+    },
+  ]) {
+    const f = reporter(t, undefined, false);
+    f.update((item) => {
+      item.sentry.watchSha = sha;
+    });
+    await f.check(() => {
+      f.update(change);
+      return runs('success');
+    });
+    assert.equal(f.reads.length, 1);
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.poll()?.attempts, undefined);
+  }
+});
 
 test('자동 보고는 미등록 및 일부 조회를 추적하고 진행 현황과 완료 결과를 각각 한 번만 보낸다', async (t) => {
   const f = reporter(t);
