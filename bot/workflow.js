@@ -157,6 +157,7 @@ export async function runWorkflow({
   signal,
   action,
   onSteer,
+  onCommonResponse,
   phase,
   suggestOnly = false,
 }) {
@@ -315,14 +316,15 @@ export async function runWorkflow({
     return { answer: prefix + text, evidence: evidence() };
   }
 
-  // 조회를 마친 모델이 요약 객체 등 잘못된 형식으로 끝낸 경우에만 한 번 재작성한다.
+  // 잘못된 형식이나 반복 조회로 조사가 멈추면 이미 읽은 자료로 한 번만 마무리한다.
   // 잘못된 응답 자체는 넘기지 않고, 재작성 결과는 도구나 변경안으로 해석하지 않는다.
-  async function retryPlainAnswer() {
+  async function finishInspection() {
     signal.throwIfAborted();
     const text = await exec(
       [
         finalInstruction,
         '읽기 전용 조사 최종 답변이다. 추가 조회 없이 sources에서 확인한 사실과 한계만 한국어 일반 텍스트로 적는다.',
+        '요청한 구현이 sources에 없으면 그 사실을 명시하고 추가 자료를 요청하지 않는다.',
         'JSON, 도구 요청, 코드 블록, 변경안 출력을 금지한다. 코드 원문과 민감정보를 노출하지 않는다.',
         'httpCandidates와 오류 정의만으로 실제 원인을 단정하지 않는다. login과 mismatch가 모두 참일 때만 비밀번호 불일치로 판단한다.',
       ].join('\n'),
@@ -347,6 +349,29 @@ export async function runWorkflow({
       throw new Error('model response');
     return answer(scrub(text.trim()));
   }
+  // 등록된 로그인 거절인데 서버 허용 목록에 로그인 구현과 오류 정의가 모두 없는 경우,
+  // 조회 가능한 공통 응답 처리 코드만 확인하고 목록 밖 구현을 반복 검색하지 않는다.
+  if (
+    action === 'inspect' &&
+    onCommonResponse &&
+    data.incident?.rejection &&
+    /Server$/i.test(git.repo) &&
+    !definitions &&
+    !snapshot.entries.some(({ path }) => /login|sign[-_]?in|auth|securityaccess/i.test(path))
+  ) {
+    const paths = snapshot.entries
+      .map(({ path }) => path)
+      .filter((path) => /\/(?:ApiResponseDto|ExceptionAdvice)\.java$/.test(path))
+      .slice(0, 2);
+    if (paths.length) {
+      await phase('feature.read', '서버 공통 응답과 예외 처리 확인');
+      await tools.get('feature.read').run({ tool: 'feature.read', paths });
+      if (Object.keys(sources).length) {
+        signal.throwIfAborted();
+        return answer(onCommonResponse({ sha: snapshot.sha, sources, skipped }));
+      }
+    }
+  }
   for (let step = 0; step <= maxSteps; step++) {
     signal.throwIfAborted();
     const hasSource = Object.keys(sources).length > 0;
@@ -367,6 +392,7 @@ export async function runWorkflow({
       '외부 서비스의 조회 범위와 누락을 명시하고 알림 부재로 정상이나 복구를 단정하지 않는다',
       '모르는 내용은 추측하지 않으며 PR 발행과 테스트는 서버만 수행한다',
       'candidates는 전체 허용 목록에서 찾은 후보일 뿐이다. 근거로 쓰려면 소스를 읽는다',
+      'feature.find는 허용된 파일명에서만 검색한다. files에 전체 허용 목록이 있으면 거기에 없는 경로를 다시 찾지 않는다',
       '조회할 수 있는 내용을 사용자에게 요구하지 않는다. 확인한 동작과 미확인 범위, 다음 조치를 구분한다',
     ];
     if (recovery) instructions.push(recovery);
@@ -450,7 +476,7 @@ export async function runWorkflow({
     } catch (error) {
       if (commandShape.test(raw)) throw new Error('invalid tool');
       if (wantsChange || (requiresCode && !hasSource)) throw error;
-      if (canRewrite) return retryPlainAnswer();
+      if (canRewrite) return finishInspection();
       if (recovery || step === maxSteps) throw error;
       recovery = '이전 응답 형식이 잘못됐다. 조회 결과를 다시 요청하지 말고 지시된 형식으로 답한다';
       continue;
@@ -503,7 +529,10 @@ export async function runWorkflow({
     if ('tool' in call) {
       const tool = tools.get(call.tool);
       const key = JSON.stringify(call);
-      if (!available.length) throw new Error('invalid tool');
+      if (!available.length) {
+        if (canRewrite && data.incident?.card && used.has(key)) return finishInspection();
+        throw new Error('invalid tool');
+      }
       try {
         if (used.has(key)) throw new Error('repeated tool');
         if (!tool) throw new Error('invalid tool');
@@ -520,7 +549,9 @@ export async function runWorkflow({
           call.paths.length > 0 &&
           call.paths.length <= maxFiles &&
           call.paths.every((path) => allowed(path, git.prefixes));
-        if (recovery || (!unknownFile && error.message !== 'repeated tool')) throw error;
+        const duplicate = error.message === 'repeated tool';
+        if (recovery && duplicate && canRewrite && data.incident?.card) return finishInspection();
+        if (recovery || (!unknownFile && !duplicate)) throw error;
         recovery =
           '이전 조회가 중복이거나 파일 선택이 잘못되어 생략했다. sources를 활용하고 files와 candidates에 있는 미조회 경로만 선택한다';
         if (requiresCode && !hasSource) await readCandidates();
@@ -541,7 +572,7 @@ export async function runWorkflow({
       Object.keys(call).length === 1
     )
       return answer(call.answer);
-    if (canRewrite && !commandShape.test(JSON.stringify(call))) return retryPlainAnswer();
+    if (canRewrite && !commandShape.test(JSON.stringify(call))) return finishInspection();
     throw new Error('model response');
   }
   throw new Error('invalid tool');

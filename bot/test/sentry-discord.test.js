@@ -1181,6 +1181,32 @@ test('TestFlight 로그인 거절은 경로와 코드가 일치하면 모델 호
   }
 });
 
+test('TestFlight 서버 허용 목록에 공통 응답만 있으면 추가 모델 호출 없이 조사 범위를 알린다', async (t) => {
+  const f = draftFixture(t, {
+    peer: true,
+    details: { method: 'POST', path: '/v1/api/auth/sign-in', status: '400', code: '4052' },
+    serverFiles: {
+      'src/ApiResponseDto.java': 'class ApiResponseDto {}',
+      'src/ExceptionAdvice.java': 'class ExceptionAdvice {}',
+      'src/Unrelated.java': 'class Unrelated {}',
+    },
+    peerNote: '공통 오류 응답 구조만 확인됩니다.',
+  });
+  await f.handle(testFlight(f.message(prod1)));
+  await f.handle(
+    mention(f, '<@42> 각 repo에 접근할 수 있는 권한을 줬던거 같은데? 수정 제안해줘', 'known', 'writer'),
+  );
+  assert.ok(f.inputs.every((input) => input.repo !== 'org/Server'));
+  const comparison = f.inputs.find((input) => input.repo === 'org/Front').comparison;
+  assert.deepEqual(comparison.contractSources, ['class ApiResponseDto {}', 'class ExceptionAdvice {}']);
+  assert.match(comparison.answer, /서버 공통 응답 처리만 확인/);
+  const reply = f.sent.at(-1);
+  assert.match(reply, /서버 공통 응답 처리만 확인/);
+  assert.match(reply, /4052 · 로그인 계정 조회 실패/);
+  assert.doesNotMatch(reply, /반복|모델 응답|\.java|Unrelated/);
+  assert.equal(f.writes.length, 0);
+});
+
 test('연관 모델의 응답 복구가 실패해도 실제 4052 정의와 제외한 파일 수만 공개한다', async (t) => {
   for (const name of ['USER_NOT_FOUND', 'UNRELATED']) {
     const f = draftFixture(t, {

@@ -268,6 +268,36 @@ test('4052 연관 저장소 조사에서 요약 객체가 오면 같은 출처�
   assert.deepEqual(output.evidence.files, reads);
 });
 
+test('Sentry의 읽기 전용 조사에서 같은 경로를 거듭 요청하면 기존 근거만으로 마무리한다', async () => {
+  const inputs = [];
+  let reads = 0;
+  const result = await runWorkflow({
+    exec: async (_, data) => {
+      inputs.push(structuredClone(data));
+      return data.tools.length ? JSON.stringify(read) : '확인한 범위에서만 답합니다.';
+    },
+    data: { request: '수정 제안해줘', incident: { card: { status: 400 } } },
+    git: {
+      repo,
+      base: 'dev',
+      prefixes: ['src/'],
+      snapshot: async () => ({ sha, entries: [{ path }] }),
+      files: async () => {
+        reads++;
+        return { [path]: source };
+      },
+    },
+    signal: AbortSignal.timeout(1000),
+    action: 'inspect',
+    phase: () => {},
+  });
+  assert.equal(reads, 1);
+  assert.equal(inputs.length, 4);
+  assert.deepEqual(inputs.at(-1).tools, []);
+  assert.deepEqual(inputs.at(-1).sources, { [path]: source });
+  assert.match(result.answer, /확인한 범위/);
+});
+
 test('읽기 전용 평문 재요청은 도구 실행, 변경안, JSON 재응답을 받지 않는다', async (t) => {
   for (const invalid of [read, fix, { summary: '두 번째 요약' }, { answer: '다시 JSON' }]) {
     const f = fixture(t, [read, { summary: '첫 요약' }, invalid, '추가 요청 금지']);

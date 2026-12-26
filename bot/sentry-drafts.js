@@ -512,28 +512,40 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
             suggest ||
             !!known ||
             !!(peer && (peerFailure || !inspected.peer || comparison?.question));
-          return runWorkflow({
-            exec: (prompt, data) => {
-              if (other) {
-                peerSha = data.sha;
-                contracts = contractSources(data.sources);
-                if (known) {
-                  const code = found.details.code;
-                  const expected = {
-                    4052: 'USER_NOT_FOUND',
-                    4053: 'USER_PASSWORD_NOT_MATCH',
-                    4351: 'ACCOUNT_INACTIVE',
-                  };
-                  const entry = Object.entries(data.sources).find(([path]) =>
-                    path.endsWith('/ErrorStatus.java'),
-                  );
-                  const definition = errorDefinition(entry?.[1], code);
-                  definitionMatched =
-                    definition?.status === 'BAD_REQUEST' && definition.name === expected[code];
-                }
+          function recordSources(data) {
+            if (other) {
+              peerSha = data.sha;
+              contracts = contractSources(data.sources);
+              if (known) {
+                const code = found.details.code;
+                const expected = {
+                  4052: 'USER_NOT_FOUND',
+                  4053: 'USER_PASSWORD_NOT_MATCH',
+                  4351: 'ACCOUNT_INACTIVE',
+                };
+                const entry = Object.entries(data.sources).find(([path]) =>
+                  path.endsWith('/ErrorStatus.java'),
+                );
+                const definition = errorDefinition(entry?.[1], code);
+                definitionMatched =
+                  definition?.status === 'BAD_REQUEST' && definition.name === expected[code];
               }
-              inspected[other ? 'peer' : 'target'] = Object.keys(data.sources).length;
-              excluded[other ? 'peer' : 'target'] = data.skipped.map((item) => item.reason);
+            }
+            inspected[other ? 'peer' : 'target'] = Object.keys(data.sources).length;
+            excluded[other ? 'peer' : 'target'] = data.skipped.map((item) => item.reason);
+          }
+          return runWorkflow({
+            onCommonResponse:
+              other && known
+                ? (data) => {
+                    recordSources(data);
+                    peerScope =
+                      '서버 공통 응답 처리만 확인했습니다. 로그인 구현과 오류 정의는 허용 목록에서 찾지 못했습니다.';
+                    return peerScope;
+                  }
+                : undefined,
+            exec: (prompt, data) => {
+              recordSources(data);
               const related = data.files?.paths.filter((path) =>
                 found.locations.includes(path.split('/').at(-1)),
               );
@@ -570,7 +582,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
             },
           });
         }
-        let comparison, other, peerSha, peerFailure;
+        let comparison, other, peerSha, peerFailure, peerScope;
         try {
           other = await related(found.repo, signal);
           if (other) {
@@ -605,7 +617,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         );
         peerReviewed = !!(inspected.peer && peerNote && !peerFailure);
         partial = [
-          peerFailure || (peerNote && '연관 저장소 확인 · ' + peerNote),
+          peerFailure || peerScope || (peerNote && '연관 저장소 확인 · ' + peerNote),
           known && !peerReviewed ? known : '',
           known && !peerReviewed ? evidenceText(found).split('\n')[0] : evidenceText(found).slice(0, 400),
         ]
@@ -652,7 +664,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
             const reason = [
               progress(),
               note ? known.split('\n').slice(0, 2).join('\n') : known,
-              peerFailure,
+              peerFailure || peerScope,
               note,
             ]
               .filter(Boolean)
