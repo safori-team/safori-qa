@@ -2,8 +2,11 @@
 export const checksEnabled = (env) => (env.SENTRY_REPORT_CHECKS ?? env.REPORT_CHECKS ?? 'true') === 'true';
 
 export async function checkStatus(git, sha, signal) {
-  const result = await git.checks(sha, signal);
-  return result ? 'CI ' + result : 'CI 결과 미확정 · 실행 전이거나 진행 중 또는 일부만 조회됨';
+  let progress;
+  const result = await git.checks(sha, signal, (status) => {
+    progress = status;
+  });
+  return 'CI ' + (result || progress?.message || '결과 미확정 · 실행 전이거나 진행 중 또는 일부만 조회됨');
 }
 
 export function sentryReporter({ store, resolveThread, drafts, enabled, now = Date.now }) {
@@ -28,7 +31,7 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, now = Da
     if (poll.next > now() || poll.done || !marker) return;
     const thread = await resolveThread(id, job.sentry);
     if (!thread || !current()) return;
-    let git, note;
+    let git, note, progress;
     try {
       git = await drafts.target(job.repo);
       if (job.pending) {
@@ -44,7 +47,9 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, now = Da
         await thread.send(task.reason + ' · ' + pr.url);
         return;
       }
-      const result = await git.checks(marker, signal);
+      const result = await git.checks(marker, signal, (status) => {
+        progress = status;
+      });
       if (result) note = 'CI ' + result;
     } catch (error) {
       if (/^github 40[13]$/.test(error.message))
@@ -57,15 +62,22 @@ export function sentryReporter({ store, resolveThread, drafts, enabled, now = Da
     poll.attempts++;
     poll.next = now() + (poll.attempts < 6 ? 60000 : 300000);
     const expired = poll.attempts >= (task.pending ? 4 : 17);
-    if (!note && expired)
+    if (!note && expired) {
       note = task.pending
         ? '기존 PR 발행 여부 미확인 · 중복 발행하지 않았습니다'
-        : 'CI 결과 미확정 · 완료된 검사 전체를 확인하지 못했습니다';
-    if (note) {
-      await thread.send(note + ' · ' + marker.slice(0, 8) + (job.pending ? '' : ' · ' + job.pr.url));
+        : 'CI ' +
+          (progress?.message ?? '결과 미확정 · 완료된 검사 전체를 확인하지 못했습니다') +
+          '\n자동 확인 종료 · 멘션으로 CI 상태를 다시 조회할 수 있습니다';
+    }
+    // 커밋마다 최초 진행 현황과 최종 결과만 보낸다. 미등록과 일시적인 조회 실패는 계속 추적한다.
+    if (progress) poll.note = 'CI ' + progress.message;
+    if (note || (progress?.active && !poll.progressSent)) {
+      await thread.send(
+        (note || poll.note) + ' · ' + marker.slice(0, 8) + (job.pending ? '' : ' · ' + job.pr.url),
+      );
       const latest = current();
       if (!latest) return;
-      latest.poll = { ...poll, done: true, note };
+      latest.poll = note ? { ...poll, done: true, note } : { ...poll, progressSent: true };
       store.save(latest);
     } else {
       task.poll = poll;

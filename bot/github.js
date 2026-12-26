@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { scrub } from './policy.js';
+import { loginReview } from './login-contract.js';
 
 const appSlug = 'safori-bot';
 const isBotDraft = (pr) =>
@@ -177,7 +178,14 @@ export async function github(env, api, identify) {
     const tree = await api('/git/trees/' + commit.tree.sha + '?recursive=1', signal);
     if (tree.truncated) throw new Error('tree truncated');
     const entries = tree.tree.filter((f) => f.mode === '100644' && readable(f.path) && f.size <= 48000);
-    return { sha, baseSha, entries, existing: new Set(tree.tree.map((entry) => entry.path)) };
+    const login = loginReview(repo, tree.tree);
+    return {
+      sha,
+      baseSha,
+      entries,
+      existing: new Set(tree.tree.map((entry) => entry.path)),
+      ...(login && { login }),
+    };
   }
   async function files(snapshot, paths, signal) {
     if (!Array.isArray(paths) || paths.length > 6) throw new Error('file selection');
@@ -192,6 +200,43 @@ export async function github(env, api, identify) {
     }
     if (JSON.stringify(result).length > 80000) throw new Error('too much source');
     return result;
+  }
+  // 보조 근거만 조회한다. 브랜치가 이동해도 분석한 커밋을 기준으로 하고 작성자·메시지는 버린다.
+  async function recentCommits(snapshot, paths, signal) {
+    signal.throwIfAborted();
+    const validSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
+    const { sha, entries } = snapshot ?? {};
+    if (!validSha(sha) || !Array.isArray(entries) || !Array.isArray(paths)) return [];
+    const selected = new Set();
+    for (const path of paths) {
+      if (typeof path === 'string' && readable(path) && entries.some((entry) => entry?.path === path))
+        selected.add(path);
+      if (selected.size === 2) break;
+    }
+    if (!selected.size) return [];
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
+    // 설치 토큰 발급이 지연되어도 이미 확인한 파일의 결과는 반환한다.
+    const stopped = new Promise((resolve) =>
+      deadline.addEventListener('abort', () => resolve(), { once: true }),
+    );
+    const history = await Promise.all(
+      [...selected].map(async (path) => {
+        try {
+          const query = new URLSearchParams({ sha, path, per_page: '1' });
+          const rows = await Promise.race([api('/commits?' + query, deadline, 'GET'), stopped]);
+          const latest = Array.isArray(rows) ? rows[0] : undefined;
+          const date = latest?.commit?.committer?.date;
+          if (!validSha(latest?.sha) || typeof date !== 'string') return;
+          const iso = new Date(date).toISOString();
+          if (date !== iso && date !== iso.replace('.000Z', 'Z')) return;
+          return { path, sha: latest.sha.slice(0, 8).toLowerCase(), date: iso };
+        } catch {
+          return;
+        }
+      }),
+    );
+    signal.throwIfAborted();
+    return history.filter(Boolean);
   }
   async function review(number, signal) {
     const pr = await pull(number, signal);
@@ -262,7 +307,8 @@ export async function github(env, api, identify) {
       })),
     });
     const commit = await post('/git/commits', {
-      message: (task.incident || task.sentry ? 'fix: ' : 'feat: ') + subject,
+      message:
+        (task.sentry?.testOnly ? 'test: ' : task.incident || task.sentry ? 'fix: ' : 'feat: ') + subject,
       tree: tree.sha,
       parents: [before.sha],
     });
@@ -286,6 +332,14 @@ export async function github(env, api, identify) {
       draft: true,
       title: '[QA] ' + subject,
       body: [
+        ...(task.sentry?.testOnly
+          ? [
+              '## 로그인 실패 안내 회귀 테스트',
+              '기존 검증은 401만 입력했습니다. 400과 코드 4052에서도 같은 안내가 표시되고 계정 정보와 서버 원문이 화면에 노출되지 않는지 확인합니다.',
+              '테스트만 추가합니다. 로그인 처리나 오류 수집 정책은 변경하지 않습니다.',
+              '',
+            ]
+          : []),
         '## 변경 파일',
         ...paths.map((path) => '- `' + path + '`'),
         '',
@@ -300,7 +354,15 @@ export async function github(env, api, identify) {
         '변경 범위와 회귀 위험을 검토한 뒤 병합해 주세요',
       ].join('\n'),
     });
-    if (!isBotDraft(pr)) throw new Error('publication uncertain');
+    if (
+      !isBotDraft(pr) ||
+      (task.sentry?.testOnly &&
+        (pr.head?.sha !== pending.sha ||
+          pr.head?.ref !== branch ||
+          pr.head?.repo?.full_name !== repo ||
+          pr.base?.ref !== base))
+    )
+      throw new Error('publication uncertain');
     return { ...pending, number: pr.number, url: pr.html_url };
   }
   async function reconcile(pending, signal) {
@@ -319,26 +381,48 @@ export async function github(env, api, identify) {
     if (!match) throw new Error('publication uncertain');
     return { ...pending, number: match.number, url: match.html_url };
   }
-  async function checks(sha, signal) {
+  // 미완료는 null로 유지한다. 중간 현황을 읽어도 기존 자동 보고가 완료로 기록하지 않는다.
+  async function checks(sha, signal, onProgress) {
     const result = await api('/commits/' + sha + '/check-runs?per_page=100', signal);
-    const runs = result.check_runs;
-    if (!runs.length || result.total_count > runs.length || runs.some((r) => r.status !== 'completed'))
+    const incomplete = (message, active = false) => {
+      onProgress?.({ message, active });
       return null;
-    const passed = runs.filter((r) => r.conclusion === 'success').length;
-    if (passed === runs.length) return '통과 · ' + passed + '개 성공';
-    const failed = runs.filter((r) =>
-      ['failure', 'timed_out', 'action_required', 'startup_failure'].includes(r.conclusion),
+    };
+    const { check_runs: runs, total_count: total } = result ?? {};
+    if (!Array.isArray(runs) || !Number.isSafeInteger(total) || total < runs.length)
+      return incomplete('결과 미확인 · 검사 목록과 전체 건수를 확인할 수 없습니다');
+    if (!total) return incomplete('검사 미등록 · 이 커밋에 아직 등록된 검사가 없습니다');
+    if (runs.some((r) => !r || (r.head_sha != null && r.head_sha !== sha)))
+      return incomplete('결과 미확인 · 검사 대상 커밋을 확인할 수 없습니다');
+    const count = (value) => runs.filter((r) => r.status === 'completed' && r.conclusion === value).length;
+    const passed = count('success');
+    if (passed === total) return '통과 · ' + passed + '개 성공';
+    const failed = count('failure') + count('timed_out') + count('startup_failure');
+    const action = count('action_required');
+    const running = runs.filter((r) => r.status === 'in_progress').length;
+    const waiting = runs.filter((r) =>
+      ['queued', 'waiting', 'pending', 'requested'].includes(r.status),
     ).length;
-    return (
-      (failed ? '실패' : '확인 필요') +
-      ' · 성공 ' +
-      passed +
-      '개, 실패·조치 필요 ' +
-      failed +
-      '개, 기타 ' +
-      (runs.length - passed - failed) +
-      '개'
-    );
+    const other = [
+      ['건너뜀', count('skipped')],
+      ['중립', count('neutral')],
+      ['취소', count('cancelled')],
+      ['만료', count('stale')],
+    ].filter(([, n]) => n);
+    const sum = other.reduce((n, [, amount]) => n + amount, 0);
+    const parts = ['성공 ' + passed + '개', '실패·조치 필요 ' + (failed + action) + '개'];
+    if (running || waiting) parts.push('실행 중 ' + running + '개', '대기 ' + waiting + '개');
+    if (sum)
+      parts.push('기타 ' + sum + '개 (' + other.map(([label, n]) => label + ' ' + n + '개').join(', ') + ')');
+    const detail = parts.join(', ');
+    if (runs.length < total)
+      return incomplete('일부 조회 · 전체 ' + total + '개 중 ' + runs.length + '개 · ' + detail);
+    if (passed + failed + action + running + waiting + sum < total)
+      return incomplete('결과 미확인 · 분류할 수 없는 검사 포함 · ' + detail);
+    if (running || waiting) return incomplete('진행 중 · ' + detail, true);
+    if (failed) return '실패 · ' + detail;
+    if (!passed || action || count('cancelled') || count('stale')) return '확인 필요 · ' + detail;
+    return '완료 · ' + detail;
   }
   return {
     repo,
@@ -346,6 +430,7 @@ export async function github(env, api, identify) {
     prefixes,
     snapshot,
     files,
+    recentCommits,
     review,
     publish,
     reconcile,

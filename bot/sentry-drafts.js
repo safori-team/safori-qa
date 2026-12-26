@@ -6,6 +6,7 @@ import { editFiles } from './work.js';
 import { sentryEvidence, readFailure, evidenceText, rejectionReport } from './sentry-query.js';
 export { sentryEvidence } from './sentry-query.js';
 import { checkStatus, checksEnabled } from './sentry-report.js';
+import { investigateLogin, loginCase, testDraftRequest } from './sentry-login.js';
 import { command, scrub } from './policy.js';
 
 const testPath = /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:spec|test)\.|Test\.java$/;
@@ -125,6 +126,7 @@ function reader(git, signal) {
     prefixes: git.prefixes,
     snapshot: (...args) => readAgain(() => git.snapshot(...args), signal),
     files: (...args) => readAgain(() => git.files(...args), signal),
+    recentCommits: git.recentCommits?.bind(git),
   };
 }
 
@@ -164,7 +166,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
   )
     throw new Error('Sentry draft configuration');
   const running = new Map();
-  const lookup = (issue, card, signal) => evidence(env, routes, issue, card, signal);
+  const lookup = (issue, card, signal, options) => evidence(env, routes, issue, card, signal, options);
 
   // 발행 대상은 Sentry 매핑으로 제한한다. 별도의 공개 프로필은 비교에만 사용한다.
   function counterpart(repo) {
@@ -252,6 +254,17 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     const send = (text) =>
       thread.send(((id !== thread.id ? '이전 알림 작업 · <#' + id + '>\n' : '') + text).slice(0, 1950));
     const suggest = event?.suggest === true;
+    const testDraft = event && testDraftRequest(event.text);
+    if (
+      testDraft &&
+      (!event.writer ||
+        !event.mentioned ||
+        event.implicit ||
+        event.mentionsOthers ||
+        event.noPublish ||
+        suggest)
+    )
+      return send('테스트 발행은 등록된 작성자가 원문 또는 현재 스레드에서 봇만 멘션해 요청할 수 있습니다.');
     async function reply(text) {
       const result = await send(text);
       // 진행 문구는 제외하고 공개한 최종 답변만 다음 질문에 사용한다.
@@ -344,6 +357,19 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
     }
     if (event && !event.writer && !event.operator)
       return send('이 알림의 저장소 작업에는 기존 봇 작성자 또는 운영자 권한이 필요합니다.');
+    // 테스트로 한정된 요청은 문구가 달라도 일반 구현 변경으로 확대하지 않는다.
+    if (
+      event &&
+      !suggest &&
+      !testDraft &&
+      !event.noPublish &&
+      /(?:테스트|tests?)\s*(?:(?:코드|파일|케이스|code|files?)\s*)?(?:전용|만|한정|(?:draft|드래프트)?\s*pr|[- ]?only)|only\s+tests?\b/iu.test(
+        event.text,
+      )
+    )
+      return send(
+        '변경하지 않았습니다. 로그인 회귀 테스트만 발행하려면 “테스트 전용 Draft PR 올려줘”라고 요청해 주세요.',
+      );
     if (event?.access && !event.skipSentry) return send(await accessReport(issue, card));
     if (readOnly && !suggest)
       return event
@@ -403,6 +429,8 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       initial = cached;
       await send('Sentry 조회 제외 · 기존에 확인한 이벤트를 기준으로 읽기만 합니다.');
     }
+    if (!suggest && saved?.pr && !saved.pending && (testDraft || saved.sentry?.testOnly))
+      return send('기존 Draft PR · ' + saved.pr.url + '\n중복 발행하지 않았습니다.');
     if (active && !suggest)
       return event
         ? send('진행 중 · ' + (saved?.reason ?? '코드 조사') + ' · 완료 시 이 스레드에 결과를 남깁니다.')
@@ -439,11 +467,50 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       task.reason = reason;
       if (!suggest) store.save(task);
     }
+    async function publishChanges(git, other, peerSha, output, checked, scope) {
+      const { snapshot, summary } = output;
+      task.finding = [scope, publicNote(typeof summary === 'string' ? summary : '').slice(0, 180)]
+        .filter(Boolean)
+        .join(' · ');
+      const { changes, paths } = checked;
+      stage = '발행 전 이슈와 기준 커밋 재검증';
+      const artifact = createHash('sha256')
+        .update(JSON.stringify([id, snapshot.sha, changes]))
+        .digest('hex');
+      store.record(id, { artifact, head: snapshot.sha, paths, tests: 'repository-ci' });
+      if (other && (await other.snapshot({}, signal)).sha !== peerSha) throw new Error('changed base');
+      const latest = await lookup(issue, card, signal);
+      if (signature(latest) !== task.signature) throw new Error('evidence');
+      signal.throwIfAborted();
+      stage = 'GitHub 발행';
+      const ensureCurrent = () => {
+        if (!store.isCurrentGroup(id, channel) || store.alertChat(id)?.readOnly)
+          throw new Error('old thread');
+      };
+      ensureCurrent();
+      job.publishing = true;
+      delete task.poll;
+      save('running', '변경 범위와 원문 확인 완료 · Draft PR 발행 중');
+      task.pr = await git.publish(
+        task,
+        snapshot,
+        changes,
+        artifact,
+        signal,
+        (pending) => {
+          signal.throwIfAborted();
+          if (pending) task.pending = pending;
+          store.save(task);
+          ensureCurrent();
+        },
+        summary,
+      );
+    }
     try {
       // 명세에 있는 로그인 거절은 모델 호출과 GitHub 변경 없이 처리한다.
       // 같은 이슈에 다른 근거가 들어오면 재검토할 수 있도록 표시한다.
       const rejection = rejectionReport(initial?.details);
-      if (!event && rejection && !task.pr && !task.pending) {
+      if (!event && rejection && !task.pr && !task.pending && !loginCase(initial, card)) {
         task.signature = signature(initial);
         task.repo = initial.repo;
         task.retryable = true;
@@ -452,17 +519,58 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         return;
       }
       save('running', suggest ? '수정 제안 · 저장소 읽기 전용 분석 중' : 'Sentry 이슈와 저장소 확인 중');
-      await send(task.reason);
-      const found = initial ?? (await lookup(issue, card, signal));
+      if (!initial || !loginCase(initial, card)) await send(task.reason);
+      const found = initial ?? (await lookup(issue, card, signal, { recent: true, incidentWindow: true }));
       task.signature = signature(found);
       stage = '대상 저장소 확인';
       if (task.repo && task.repo !== found.repo) throw new Error('unknown repo');
       const known = rejectionReport(found.details);
       task.repo = found.repo;
       signal.throwIfAborted();
+      if (!task.pending && !task.pr) delete task.sentry.testOnly;
       if (task.pending) {
         const git = await readAgain(() => target(found.repo), signal);
         task.pr = await readAgain(() => git.reconcile(task.pending, signal), signal);
+      } else if (loginCase(found, card)) {
+        save('running', '로그인 명세와 회귀 테스트 확인 중');
+        const { front, server, ready, report } = await investigateLogin({
+          found,
+          card,
+          target: (repo) => readAgain(() => target(repo), signal),
+          related: (repo) => related(repo, signal),
+          signal,
+          failure,
+          previous: saved?.pr,
+          allowTest: !readOnly && !event?.skipSentry,
+          showChecks: checksEnabled(env),
+        });
+        signal.throwIfAborted();
+        if (!testDraft || !ready || task.pr) {
+          task.retryable = !event;
+          const reason =
+            (event && !suggest ? 'Draft PR 보류 · ' : '') +
+            report +
+            (testDraft
+              ? '\n발행 조건 미충족 · 검토한 앱·서버 코드와 dev 테스트 원본이 모두 일치해야 합니다.'
+              : '');
+          save('handoff', reason);
+          return reply(reason);
+        }
+        task.sentry.testOnly = true;
+        await publishChanges(
+          front.git,
+          server.git,
+          server.snapshot.sha,
+          {
+            snapshot: front.snapshot,
+            summary: '로그인 실패 안내에 400 응답과 계정 정보 비노출 검증 추가',
+          },
+          front.plan,
+          '로그인 회귀 테스트 1개 파일',
+        );
+      } else if (testDraft) {
+        save('handoff', '이 이벤트에는 확인된 로그인 회귀 테스트 변경안이 없습니다.');
+        return reply('Draft PR 보류 · ' + task.reason);
       } else {
         save('running', '관련 코드와 회귀 테스트 확인 중');
         stage = '코드 조사';
@@ -721,43 +829,7 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
             save('running', '변경안 자동 보완 · ' + task.correction);
           }
         }
-        const { snapshot, summary } = output;
-        task.finding = [progress(), publicNote(typeof summary === 'string' ? summary : '').slice(0, 180)]
-          .filter(Boolean)
-          .join(' · ');
-        const { changes, paths } = checked;
-        stage = '발행 전 이슈와 기준 커밋 재검증';
-        const artifact = createHash('sha256')
-          .update(JSON.stringify([id, snapshot.sha, changes]))
-          .digest('hex');
-        store.record(id, { artifact, head: snapshot.sha, paths, tests: 'repository-ci' });
-        if (other && (await other.snapshot({}, signal)).sha !== peerSha) throw new Error('changed base');
-        const latest = await lookup(issue, card, signal);
-        if (signature(latest) !== task.signature) throw new Error('evidence');
-        signal.throwIfAborted();
-        stage = 'GitHub 발행';
-        const ensureCurrent = () => {
-          if (!store.isCurrentGroup(id, channel) || store.alertChat(id)?.readOnly)
-            throw new Error('old thread');
-        };
-        ensureCurrent();
-        job.publishing = true;
-        delete task.poll;
-        save('running', '변경 범위와 원문 확인 완료 · Draft PR 발행 중');
-        task.pr = await git.publish(
-          task,
-          snapshot,
-          changes,
-          artifact,
-          signal,
-          (pending) => {
-            signal.throwIfAborted();
-            if (pending) task.pending = pending;
-            store.save(task);
-            ensureCurrent();
-          },
-          summary,
-        );
+        await publishChanges(git, other, peerSha, output, checked, progress());
       }
       delete task.pending;
       save('ready', 'Draft PR 발행 완료');

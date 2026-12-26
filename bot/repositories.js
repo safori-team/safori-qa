@@ -288,7 +288,11 @@ export function registry(env, models, load = discover) {
       prefixes: [...git.prefixes],
       async snapshot(_task, signal) {
         const current = await git.snapshot({}, signal);
-        const view = { sha: current.sha, entries: current.entries.map(({ path }) => ({ path })) };
+        const view = {
+          sha: current.sha,
+          entries: current.entries.map(({ path }) => ({ path })),
+          ...(current.login && { login: current.login }),
+        };
         snapshots.set(view, current);
         return view;
       },
@@ -296,6 +300,11 @@ export function registry(env, models, load = discover) {
         const current = snapshots.get(view);
         if (!current) throw new Error('file selection');
         return git.files(current, paths, signal);
+      },
+      async recentCommits(view, paths, signal) {
+        signal.throwIfAborted();
+        const current = snapshots.get(view);
+        return current ? git.recentCommits(current, paths, signal) : [];
       },
     };
   }

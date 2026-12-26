@@ -69,6 +69,7 @@ for (const shared of [false, true]) {
       const issue = 'https://sentry.io/api/0/organizations/test/issues/123/';
       const group = issue + '?environment=' + environment;
       const event = issue + 'events/latest/?environment=' + environment;
+      const list = issue + 'events/?environment=' + environment;
       const model = 'https://api.openai.com/v1/responses';
       t.mock.method(globalThis, 'fetch', async (url, options) => {
         requests.push(String(url));
@@ -88,6 +89,7 @@ for (const shared of [false, true]) {
               },
             },
           });
+        if (url.startsWith(list + '&')) return Response.json([]);
         if (url !== model) throw Error('unexpected request');
         models.push(JSON.parse(JSON.parse(options.body).input));
         return Response.json({ output: [{ content: [{ type: 'output_text', text: '확인한 계정 상태' }] }] });
@@ -109,7 +111,11 @@ for (const shared of [false, true]) {
         ],
       });
       assert.match(sent.at(-1), /4052.*계정 조회 실패/);
-      assert.deepEqual(requests, [group, event]);
+      const recent = requests[2];
+      assert.ok(recent.startsWith(list + '&start='));
+      assert.match(recent, /&end=.*&per_page=100$/);
+      assert.deepEqual(requests, [group, event, recent]);
+      assert.match(sent.join(' '), /최근 24시간/);
       const question = {
         ...root,
         author: { id: 'member' },
@@ -144,7 +150,7 @@ for (const shared of [false, true]) {
       }
       assert.equal(replies.length, shared ? 1 : 2);
       assert.ok(replies.every((text) => text.includes('<#' + original + '>')));
-      assert.deepEqual(requests, [group, event, group, event, model]);
+      assert.deepEqual(requests, [group, event, recent, group, event, model]);
       assert.doesNotMatch(JSON.stringify([sent, replies, models]), /secret|비밀번호 불일치/);
     },
   );

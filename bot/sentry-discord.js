@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { loginCase, testDraftRequest } from './sentry-login.js';
 import { httpMinutes } from './tempo.js';
 import { monitoringScope } from './monitoring.js';
 import { evidenceText, readFailure, rejectionReport } from './sentry-query.js';
@@ -218,7 +219,11 @@ export function sentryDiscord({
       skipMetrics ? '' : httpCounts(readers?.readHttp, signal, metrics, minutes),
       !readEvent || !issue || excluded.includes('sentry')
         ? undefined
-        : readEvent(issue, card, signal).catch((error) => {
+        : readEvent(issue, card, signal, {
+            recent:
+              !text || /영향|빈도|사용자|횟수|집계|통계|버전|빌드|재발|몇\s*건|최근|발생|얼마나/.test(text),
+            incidentWindow: true,
+          }).catch((error) => {
             reason = readFailure(error);
           }),
     ]);
@@ -358,7 +363,9 @@ export function sentryDiscord({
     const numericCode =
       /(?:에러|오류|응답|상태)\s*코드|코드\s*[:#]?\s*\d{3,6}\b/u.test(text) &&
       !/저장소|레포|소스|구현|코드\s*(?:대조|조사)|\brepo\b/iu.test(text);
-    const draft = /^(?:draft\s*pr|드래프트\s*pr)(?:\s*(?:생성|발행|진행|부탁))?[.!]*$/iu.test(text);
+    const draft =
+      testDraftRequest(text) ||
+      /^(?:draft\s*pr|드래프트\s*pr)(?:\s*(?:생성|발행|진행|부탁))?[.!]*$/iu.test(text);
     const accessQuery = decision.action === 'access' && !decision.noPublish && !numericCode;
     const proposal = /(?:수정|변경|개선)\s*(?:안|방안|제안)|제안만/u.test(text);
     const investigation =
@@ -755,7 +762,11 @@ export function sentryDiscord({
       const detail = (sentry + '\n' + active + '\n' + http).slice(0, 1850);
       let result;
       const rejection = rejectionReport(found?.details);
-      if (rejection) {
+      const loginReport = drafts && !original.readOnly && !original.legacyReview && loginCase(found, card);
+      if (loginReport) {
+        result = rejection;
+        await thread.send([active, http].filter(Boolean).join('\n').slice(0, 1850) || '서버 지표 미확인');
+      } else if (rejection) {
         result = '분석 완료\n' + rejection;
         await thread.send(detail);
       } else {
@@ -785,7 +796,7 @@ export function sentryDiscord({
           release();
         }
       }
-      await thread.send(result);
+      if (!loginReport) await thread.send(result);
       store.saveAlertChat(thread.id, {
         ...original,
         failed: undefined,

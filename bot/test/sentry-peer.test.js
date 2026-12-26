@@ -14,6 +14,7 @@ const row = { name: 'SAFORI-Server', full: peer, private: false, archived: false
 
 test('Sentry 발행 매핑이 없는 공개 상대 저장소는 조직 목록과 프로필의 기준 브랜치에서만 읽는다', async (t) => {
   const urls = [];
+  const sha = 'a'.repeat(40);
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     urls.push([url, options.method ?? 'GET']);
     if (url.endsWith('/orgs/org/repos?per_page=100&page=1'))
@@ -27,8 +28,8 @@ test('Sentry 발행 매핑이 없는 공개 상대 저장소는 조직 목록과
           default_branch: 'main',
         },
       ]);
-    if (url.endsWith('/git/ref/heads/dev')) return Response.json({ object: { sha: '1234' } });
-    if (url.endsWith('/git/commits/1234')) return Response.json({ tree: { sha: 'tree' } });
+    if (url.endsWith('/git/ref/heads/dev')) return Response.json({ object: { sha } });
+    if (url.endsWith('/git/commits/' + sha)) return Response.json({ tree: { sha: 'tree' } });
     if (url.endsWith('/git/trees/tree?recursive=1'))
       return Response.json({
         tree: [
@@ -39,24 +40,43 @@ test('Sentry 발행 매핑이 없는 공개 상대 저장소는 조직 목록과
       });
     if (url.endsWith('/git/blobs/valid'))
       return Response.json({ content: Buffer.from('const id = 1;').toString('base64') });
+    if (url.endsWith('/commits?sha=' + sha + '&path=src%2Fapi.ts&per_page=1'))
+      return Response.json([
+        { sha: 'b'.repeat(40), commit: { committer: { date: '2026-12-20T01:23:00Z' } } },
+      ]);
     throw new Error('Unexpected GitHub route');
   });
   const r = registry(env, {});
   const git = await r.sentryPeer(app);
-  assert.deepEqual(Object.keys(git).sort(), ['base', 'files', 'prefixes', 'repo', 'snapshot']);
+  assert.deepEqual(Object.keys(git).sort(), [
+    'base',
+    'files',
+    'prefixes',
+    'recentCommits',
+    'repo',
+    'snapshot',
+  ]);
   assert.equal(git.repo, peer);
   assert.equal(git.base, 'dev');
   assert.deepEqual(git.prefixes, ['src/']);
   const signal = AbortSignal.timeout(2000);
   const view = await git.snapshot({ pr: { number: 1 } }, signal);
-  assert.deepEqual(view, { sha: '1234', entries: [{ path: 'src/api.ts' }] });
+  assert.deepEqual(view, { sha, entries: [{ path: 'src/api.ts' }] });
   assert.deepEqual(await git.files(view, ['src/api.ts'], signal), { 'src/api.ts': 'const id = 1;' });
   view.entries.push({ path: 'src/secret.ts', sha: 'sensitive' });
   await assert.rejects(git.files(view, ['src/secret.ts'], signal), /file selection/);
   await assert.rejects(git.files({ ...view }, ['src/api.ts'], signal), /file selection/);
   assert.equal(urls.length, 5);
-  assert.ok(urls.every(([url, method]) => url.startsWith('https://api.github.com/') && method === 'GET'));
   assert.ok(urls.slice(1).every(([url]) => url.startsWith('https://api.github.com/repos/' + peer + '/git/')));
+  view.sha = 'c'.repeat(40);
+  view.entries.push({ path: 'src/extra.ts' });
+  assert.deepEqual(await git.recentCommits({ ...view }, ['src/api.ts'], signal), []);
+  assert.deepEqual(await git.recentCommits(view, ['src/extra.ts', 'src/api.ts'], signal), [
+    { path: 'src/api.ts', sha: 'bbbbbbbb', date: '2026-12-20T01:23:00.000Z' },
+  ]);
+  assert.equal(urls.length, 6);
+  assert.ok(urls.at(-1)[0].startsWith('https://api.github.com/repos/' + peer + '/commits?'));
+  assert.ok(urls.every(([url, method]) => url.startsWith('https://api.github.com/') && method === 'GET'));
 });
 
 test('조직·원본 매핑·동일 접두어의 상대 프로필이 없으면 탐색하지 않는다', async () => {

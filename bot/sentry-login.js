@@ -1,0 +1,194 @@
+import { frontRepo, serverRepo } from './login-contract.js';
+import { signInRejection, recentEvidenceText } from './sentry-query.js';
+import { planLoginTest } from './sentry-login-test.js';
+import { editFiles } from './work.js';
+
+const testPath = 'apps/user/__tests__/login-fail-reason.test.tsx';
+const reviewedTest = '3e545c6d6f3b0bd8cb079dda65a2854a4921a679';
+
+export function loginCase(found, card) {
+  return (
+    found?.repo === frontRepo &&
+    /^user-(?:testflight-alpha|dev|prod)$/.test(card.environment) &&
+    found.details?.path === '/v1/api/auth/sign-in' &&
+    !!signInRejection(found.details)
+  );
+}
+
+// 일반 수정 요청, 인용문, 제안만 요청한 경우와 자동 알림에서는 테스트를 발행하지 않는다.
+export function testDraftRequest(text) {
+  return /^(?:로그인\s*)?(?:실패\s*)?(?:회귀\s*)?테스트\s*(?:전용|만|만으로)?\s*(?:draft\s*pr|드래프트\s*pr)(?:을|를|로)?\s*(?:올려|만들어|생성해|발행해)(?:\s*(?:줘|주세요))?[.!]*$/iu.test(
+    text.trim(),
+  );
+}
+
+const shaText = (sha) => (/^[0-9a-f]{40}$/i.test(sha) ? sha.slice(0, 8) : '미확인');
+
+async function history(git, snapshot, files, signal) {
+  if (!git?.recentCommits || !snapshot) return [];
+  const paths = snapshot.entries
+    .map((row) => row.path)
+    .filter((path) => files.some((file) => path.endsWith('/' + file)));
+  if (!paths.length) return [];
+  try {
+    return await git.recentCommits(snapshot, paths, signal);
+  } catch {
+    signal.throwIfAborted();
+    return [];
+  }
+}
+
+function changed(rows, kind) {
+  const newest = rows
+    .filter((row) => /^[a-f0-9]{8}$/.test(row.sha) && Number.isFinite(Date.parse(row.date)))
+    .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))[0];
+  if (!newest) return '';
+  const day = new Date(Date.parse(newest.date) + 9 * 3600000).toISOString().slice(0, 10);
+  return kind + ' ' + day + ' ' + newest.sha;
+}
+
+async function testPlan(git, snapshot, details, signal) {
+  const entry = snapshot?.entries.find((f) => f.path === testPath);
+  if (!entry || details.code !== '4052') return;
+  const sources = await git.files(snapshot, [testPath], signal);
+  const source = sources[testPath];
+  const edit = planLoginTest(testPath, source, details);
+  if (!edit) return;
+  // 검토한 Git blob과 승인된 단일 편집만 사용한다. 메시지나 모델 출력은 패치에 들어가지 않는다.
+  if (entry.sha !== reviewedTest) return { stale: true };
+  const changes = editFiles([edit], sources, snapshot, git.prefixes);
+  return { changes, paths: [testPath] };
+}
+
+export async function investigateLogin({
+  found,
+  card,
+  target,
+  related,
+  signal,
+  failure,
+  previous,
+  allowTest = true,
+  showChecks = true,
+}) {
+  const d = found.details;
+  const errors = [];
+  async function attempt(label, run) {
+    try {
+      return await run();
+    } catch (error) {
+      signal.throwIfAborted();
+      errors.push(failure(error, label));
+    }
+  }
+  const [front, server] = await Promise.all([
+    attempt('Front 확인', async () => {
+      const git = await target(found.repo);
+      if (git.repo !== frontRepo) throw Error('unknown repo');
+      const snapshot = await git.snapshot({}, signal);
+      const [plan, commits] = await Promise.all([
+        attempt('회귀 테스트 확인', () => testPlan(git, snapshot, d, signal)),
+        history(git, snapshot, ['login-fail-reason.test.tsx'], signal),
+      ]);
+      return { git, snapshot, plan, commits };
+    }),
+    attempt('Server 확인', async () => {
+      const git = await related(found.repo);
+      if (git?.repo !== serverRepo) throw Error('peer unavailable');
+      const snapshot = await git.snapshot({}, signal);
+      const commits = await history(git, snapshot, ['ApiResponseDto.java', 'ExceptionAdvice.java'], signal);
+      return { git, snapshot, commits };
+    }),
+  ]);
+  signal.throwIfAborted();
+  const app = front?.snapshot.login;
+  const api = server?.snapshot.login;
+  const gap = front?.plan?.changes;
+  const confirmed = api?.lookup;
+  const meaning = signInRejection(d).split(' · ')[0];
+  const ready = !!(
+    gap &&
+    api?.lookup &&
+    api?.fields &&
+    app?.screen &&
+    app?.fields &&
+    front.git.base === 'dev'
+  );
+  const seen =
+    d.occurredAt &&
+    Number.isFinite(Date.parse(d.occurredAt)) &&
+    new Date(Date.parse(d.occurredAt) + 9 * 3600000).toISOString().slice(0, 19).replace('T', ' ') + ' KST';
+  const changeInfo = [
+    changed(front?.commits ?? [], '로그인 테스트'),
+    changed(server?.commits ?? [], '공통 응답'),
+  ].filter(Boolean);
+  const heading = [
+    '**' + meaning + ' · HTTP 400 / ' + d.code + '**',
+    [
+      d.method + ' ' + d.path,
+      card.environment,
+      d.version && '앱 ' + d.version,
+      d.build && '빌드 ' + d.build,
+      seen,
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    recentEvidenceText(found.stats),
+    found.stats?.count != null &&
+      '이슈 누적 ' +
+        found.stats.count +
+        '건' +
+        (found.stats.userCount != null ? ' · 기록된 사용자 ' + found.stats.userCount + '명' : '') +
+        ' (다른 오류 코드가 포함될 수 있음)',
+  ];
+  const lines = [
+    ...heading,
+    '',
+    '**확인한 근거**',
+    app?.fields && api?.fields
+      ? '앱과 서버 모두 아이디와 비밀번호를 문자열로 처리하며 필드명이 일치합니다.'
+      : '요청 필드와 서버 명세의 일치 여부는 현재 기준에서 확인하지 못했습니다.',
+    d.code === '4052' &&
+      confirmed &&
+      '일반 사용자 로그인은 아이디로 계정을 먼저 조회합니다. 4052는 비밀번호 비교 전에 발생합니다. 비밀번호 불일치는 4053입니다.',
+    d.code === '4052' && '이번 입력의 오타와 해당 환경의 계정 미등록은 구분할 수 없습니다.',
+    d.code === '4351' && '계정의 구체적인 이용 제한 사유는 확인되지 않았습니다.',
+    !confirmed && '오류 의미는 등록 명세 기준입니다. 현재 서버 조회 구현은 미확인입니다.',
+    app?.reporting &&
+      '앱은 로그인 400도 Sentry에 보고합니다. 따라서 정상적인 입력 거절도 알림으로 들어올 수 있습니다.',
+    '',
+    '**수정 제안**',
+    gap
+      ? '기존 테스트는 제목에 400·401을 적었지만 401만 실행합니다. 400·4052에서도 동일한 안내가 뜨고 계정 정보가 노출되지 않는지 확인하는 테스트를 추가할 수 있습니다.'
+      : front?.plan?.stale
+        ? '테스트 원본이 변경되어 자동 편집을 보류했습니다.'
+        : '추가로 필요한 테스트를 특정하지 못해 변경안을 만들지 않았습니다.',
+    d.code === '4052' &&
+      '인증 로직은 유지합니다. 알파에 등록된 테스트 계정으로 재현되면 앱이 접속한 서버와 계정이 등록된 환경부터 대조하세요.',
+    previous?.url
+      ? '기존 Draft PR · ' + previous.url
+      : ready &&
+        allowTest &&
+        '작성자가 “테스트 전용 Draft PR 올려줘”라고 요청하면 테스트만 발행합니다.' +
+          (showChecks ? ' CI 결과도 이 스레드에 알립니다.' : ''),
+    ...errors,
+    '',
+    '기준 커밋 · Front ' +
+      shaText(front?.snapshot.sha) +
+      ' / Server ' +
+      shaText(server?.snapshot.sha) +
+      ' · 실제 배포본과 동일한지는 미확인',
+    changeInfo.length
+      ? '관련 파일 마지막 변경 · ' + changeInfo.join(' · ')
+      : '관련 파일 변경 이력은 확인하지 못했습니다.',
+  ];
+  return {
+    front,
+    server,
+    ready,
+    report: lines
+      .filter((v) => typeof v === 'string')
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n'),
+  };
+}

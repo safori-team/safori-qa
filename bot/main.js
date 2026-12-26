@@ -98,7 +98,8 @@ const handleSentry = sentryDiscord({
   readEvent:
     drafts?.lookup ??
     (env.SENTRY_READ_TOKEN && env.SENTRY_PROJECT
-      ? (issue, card, signal) => sentryEvidence(env, { [env.SENTRY_PROJECT]: null }, issue, card, signal)
+      ? (issue, card, signal, options) =>
+          sentryEvidence(env, { [env.SENTRY_PROJECT]: null }, issue, card, signal, options)
       : undefined),
   store,
   models,
