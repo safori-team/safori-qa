@@ -56,20 +56,68 @@ function sentryEvents(env) {
   url.searchParams.set('statsPeriod', '5m');
   url.searchParams.set('per_page', '100');
   for (const value of env.ALERT_ENVIRONMENTS.split(',')) url.searchParams.append('environment', value);
-  return async (signal) => {
+  const environments = new Set(env.ALERT_ENVIRONMENTS.split(','));
+  return async (signal, statuses = []) => {
     const rows = await read(url, env.SENTRY_READ_TOKEN, signal);
+    const routes = statuses.length && JSON.parse(env.ALERT_ROUTES);
     const events = new Map();
     for (const row of rows.slice(0, 100)) {
       if (!row?.eventID || !Array.isArray(row.tags) || events.has(row.eventID)) continue;
       const tags = Object.fromEntries(
         row.tags.filter((t) => t && typeof t.key === 'string').map((t) => [t.key, t.value]),
       );
+      // 명시한 상태 집계는 수동 조회 전용이다. 자동 장애 판정으로 전달하지 않는다.
+      if (statuses.length) {
+        const endpoint = tags.route ?? tags.endpoint;
+        const status = String(tags.http_status ?? '');
+        if (!/^[1-5]\d\d$/.test(status) || !statuses.some((code) => matchesStatus(status, code))) continue;
+        if (
+          !environments.has(tags.env ?? tags.environment) ||
+          (tags.environment && !environments.has(tags.environment)) ||
+          typeof endpoint !== 'string' ||
+          !Object.hasOwn(routes, endpoint) ||
+          !routes[endpoint]
+        )
+          continue;
+        events.set(row.eventID, { status, route: routeName(routes[endpoint]) });
+        continue;
+      }
       const event = { event_id: row.eventID, tags, contexts: { trace: row.contexts?.trace } };
       const [alert] = normalize('sentry', { data: { event } }, env);
       if (alert) events.set(row.eventID, { alert, network: tags.http_status === 'network_error' });
     }
     return [...events.values()];
   };
+}
+
+// URL, PR 번호, 시간과 개수는 응답 코드로 해석하지 않는다.
+export function sentryStatuses(text) {
+  const clean = text.replace(/https?:\/\/\S+|(?:\b[pm]r\s*#?\s*|#)\d+/giu, '');
+  const codes =
+    clean.match(
+      /(?<![\w.])[1-5](?:\d\d|xx)(?![\w]|\.\d|\s*(?:분(?!석)|시간|일|건(?!수)|개|회|번\s*PR))/giu,
+    ) ?? [];
+  return [...new Set(codes.map((code) => code.toLowerCase()))];
+}
+
+function matchesStatus(status, code) {
+  return code.endsWith('xx') ? status[0] === code[0] : status === code;
+}
+
+function statusSummary(rows, statuses) {
+  const counts = new Map();
+  for (const { status, route } of rows) {
+    const key = 'HTTP ' + status + ' · ' + route;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const summary = statuses
+    .map((code) => 'HTTP ' + code + ' ' + rows.filter((row) => matchesStatus(row.status, code)).length + '건')
+    .join(', ');
+  return [
+    summary,
+    ...rankedLines(counts, ([, a], [, b]) => b - a),
+    '등록된 환경·경로의 고유 이벤트 기준이며 전체 요청 수와 다를 수 있습니다',
+  ].join('\n');
 }
 
 const services = {
@@ -113,7 +161,7 @@ export function monitoringTargets(text) {
   )
     return [];
   const lookup =
-    /분석|상태|확인|점검|조회|접근|접속|연결|권한|볼\s*수|알[림람려]|요약|이상|장애|에러|오류|어때|봐\s*줘|보여|분류|로그|이슈|analy[sz]e|alerts?|check|access|status|errors?|issues?|[?？]/iu;
+    /건수|몇\s*[건개]|통계|집계|분포|횟수|발생|분석|상태|확인|점검|조회|접근|접속|연결|권한|볼\s*수|알[림람려]|요약|이상|장애|에러|오류|어때|봐\s*줘|보여|분류|로그|이슈|analy[sz]e|alerts?|check|access|status|errors?|issues?|[?？]/iu;
   return lookup.test(text) ? targets : [];
 }
 
@@ -184,7 +232,9 @@ export function sentryReader(env, store) {
     if (!env.SENTRY_SECRET || !store) return async () => missing;
     if (!env.ALERT_PORT) return async () => 'Sentry 웹훅 수신이 꺼져 있습니다\n' + missing;
     // 수신 설정만으로는 웹훅 도착 여부를 알 수 없으므로 봇에 남은 기록만 집계한다
-    return async () => {
+    return async (_signal, statuses = []) => {
+      if (statuses.length)
+        return '웹훅 수신 기록으로는 요청한 HTTP 상태별 건수를 확인할 수 없습니다\n' + missing;
       const since = Date.now() - 86400000;
       const count = store.sentryCount(since);
       const cards =
@@ -204,10 +254,11 @@ export function sentryReader(env, store) {
   if (!env.ALERT_ROUTES || !env.ALERT_ENVIRONMENTS)
     return async () => 'Sentry 조회 대상 환경과 경로를 설정해 주세요';
   const events = sentryEvents(env);
-  return async (signal) => {
+  return async (signal, statuses = []) => {
     try {
-      const rows = await events(signal);
+      const rows = await events(signal, statuses);
       const scope = 'Sentry 조회 성공 · 최근 5분의 오류 이벤트 최대 100건 기준';
+      if (statuses.length) return scope + '\n' + statusSummary(rows, statuses);
       if (!rows.length) return scope + '\n등록된 환경과 경로에 HTTP 5xx 또는 네트워크 오류가 없습니다';
       const counts = new Map();
       let networkErrors = 0;

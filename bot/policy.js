@@ -139,7 +139,7 @@ export function intent(text, mentionsRepo = false) {
     );
   const code =
     mentionsRepo ||
-    /저장소|레포|리포지토리|코드|구현부|소스|파일|구조|로직|백엔드|프론트엔드|\b(?:github(?!\s+pages)|repo|code|feature)\b|\.(?:java|jsx?|tsx?|py|md)\b/iu.test(
+    /저장소|레포|리포지토리|코드|구현부|소스|파일|구조|로직|백엔드|프론트|서버\s*구현|앱\s*화면|\b(?:github(?!\s+pages)|repo|code|feature)\b|\.(?:java|jsx?|tsx?|py|md)\b/iu.test(
       direct,
     );
   const project =
@@ -149,18 +149,22 @@ export function intent(text, mentionsRepo = false) {
     /기능|화면|구현|동작|사용|쓰고|기술|스택|연동|흐름|노출|수정|변경|제거|삭제|추가|지원|버그|오류|배포한/iu.test(
       direct,
     );
+  const suggest = /(?:수정|개선|변경)\s*(?:제안|방안|안(?:을|만|\s|$))/u.test(direct);
   const access =
     code &&
-    /접근|열람|권한|연결\s*(?:여부|상태)|(?:읽을|볼|조회할)\s*수|접속|access\b/iu.test(direct) &&
+    /저장소\s*(?:목록|리스트)|레포\s*(?:목록|리스트)|접근|열람|권한|연결\s*(?:여부|상태)|(?:읽을|볼|조회할)\s*수|접속|access\b/iu.test(
+      direct,
+    ) &&
     !/분석|원인|구현부|로직|찾아|조사|살펴|검토|설명|버그|수정안|변경안/iu.test(direct);
   const inspect =
     (code || project) &&
-    /검토|분석|확인|찾아|읽어|살펴|설명|보여|봐\s*줘|어떻|어떻게|어디|파악|조사|조회|원인|설계|수정안|변경안|가능|수\s*있|알려|inspect|[?？]/iu.test(
+    /비교|대조|교차|검토|분석|확인|찾아|읽어|살펴|설명|보여|봐\s*줘|어떻|어떻게|어디|파악|조사|조회|원인|설계|수정안|변경안|가능|수\s*있|알려|inspect|[?？]/iu.test(
       direct,
     );
   let action = 'answer';
   if (write) action = 'change';
   else if (pr || review) action = 'review';
+  else if (suggest && code) action = 'inspect';
   else if (access) action = 'access';
   else if (published && !code) action = 'documents';
   else if (inspect) action = 'inspect';

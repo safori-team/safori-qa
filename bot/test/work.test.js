@@ -233,3 +233,59 @@ test('크기 또는 모드 제한으로 목록에서 제외된 파일도 새 파
   const tree = { ...snapshot, existing: new Set([regression.path]) };
   assert.throws(() => editFiles([regression], sources, tree, prefixes), /edit mismatch/);
 });
+
+test('Expo 화면을 읽을 때 프로필과 민감 경로를 검사하고 변경 권한은 확장하지 않는다', async () => {
+  const page = 'apps/user/app/(tabs-user)/diaries/[id].tsx';
+  const paths = [
+    page,
+    'apps/user/app/(auth)/login.tsx',
+    'apps/user/app/(tabs)/../test.tsx',
+    'apps/care/app/(tabs-care)/profile.tsx',
+    'apps/user/app/(tabs)/[token].tsx',
+    'apps/user/app/(tabs)/test.sh',
+  ];
+  const tree = paths.map((path) => ({ path, sha: 'blob', size: 100, mode: '100644' }));
+  const git = await github(
+    { TASK_REPOSITORY: 'org/Front', TASK_BASE: 'main', TASK_PATHS: 'apps/user/' },
+    async (path) => {
+      if (path.startsWith('/git/ref/')) return { object: { sha: 'a' } };
+      if (path.startsWith('/git/commits/')) return { tree: { sha: 'b' } };
+      if (path.startsWith('/git/trees/')) return { tree };
+      if (path.startsWith('/git/blobs/'))
+        return { content: Buffer.from('export default Page').toString('base64') };
+      throw Error('unexpected');
+    },
+  );
+  const snap = await git.snapshot({}, AbortSignal.timeout(1000));
+  assert.deepEqual(
+    snap.entries.map((entry) => entry.path),
+    [page],
+  );
+  const files = await git.files(snap, [page], AbortSignal.timeout(1000));
+  assert.equal(files[page], 'export default Page');
+  assert.throws(
+    () => editFiles([{ path: page, before: 'Page', after: 'NewPage' }], files, snap, git.prefixes),
+    /invalid edit/,
+  );
+});
+
+test('CI는 전체 검사 완료 시에만 성공·실패·기타 건수를 구분한다', async () => {
+  const result = { check_runs: [], total_count: 3 };
+  const git = await github(
+    { TASK_REPOSITORY: 'org/Front', TASK_BASE: 'main', TASK_PATHS: 'apps/' },
+    async () => result,
+  );
+  const read = () => git.checks('a', AbortSignal.timeout(1000));
+  assert.equal(await read(), null);
+  result.check_runs = ['success', 'failure', 'skipped'].map((conclusion) => ({
+    status: 'completed',
+    conclusion,
+  }));
+  assert.match(await read(), /실패.*성공 1개.*필요 1개.*기타 1개/);
+  result.check_runs[1].status = 'in_progress';
+  assert.equal(await read(), null);
+  result.check_runs = [{ status: 'completed', conclusion: 'success' }];
+  assert.equal(await read(), null);
+  result.total_count = 1;
+  assert.match(await read(), /통과/);
+});

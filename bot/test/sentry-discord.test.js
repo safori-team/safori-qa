@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { sentryCard, sentryDiscord, sentryDiscordSettings } from '../sentry-discord.js';
 import { openStore } from '../store.js';
+import { sentryReporter } from '../sentry-report.js';
 import { sentryReader } from '../monitoring.js';
 import { createSentryDrafts, sentryEvidence } from '../sentry-drafts.js';
 
@@ -116,6 +117,9 @@ function fixture(t, options = {}) {
   const handle = sentryDiscord({ config: combined, store, models, readGrafana, readHttp, ...options });
   function message(channelId = c1, id = card.id, issue = '123') {
     const thread = {
+      type: 11,
+      isThread: () => true,
+      sendTyping: async () => {},
       id,
       guildId: 'server',
       parentId: channelId,
@@ -481,7 +485,11 @@ function draftFixture(t, options = {}) {
       if (options.lost) throw Error('raw body');
       return { url: 'draft/1', sha: 'b' };
     },
-    reconcile: async () => ({ url: 'draft/1', sha: 'b' }),
+    reconcile: async () => {
+      if (options.uncertain) throw Error('publication uncertain');
+      return { url: 'draft/1', sha: 'b' };
+    },
+    checks: async (sha) => options.checks?.(sha) ?? null,
   };
   const models = {
     select: () => 'openai',
@@ -492,37 +500,77 @@ function draftFixture(t, options = {}) {
         if (options.failed) throw Error('failed');
         return '첫 분석';
       }
+      if (options.early && !data.sources[path] && !prompt.includes('아직 소스를 확인하지 않았다'))
+        return JSON.stringify({ question: '추가 근거가 있나요?' });
       if (!data.sources[path]) return JSON.stringify({ tool: 'feature.read', paths: [path] });
+      if (data.repo === 'org/Server') return '필수 필드는 날짜입니다.';
+      if (options.correct && !data.request.includes('직전 변경안'))
+        return JSON.stringify({ edits: [change] });
+      if (options.question) return JSON.stringify({ question: options.question });
+      if (data.request.startsWith('오류와 코드'))
+        return '날짜 형식을 검증하세요.\nconst secret = rows.length;\nPR 발행 도구가 없습니다.';
       return JSON.stringify({ edits: options.edits ?? [change, testEdit] });
     },
   };
   const drafts = createSentryDrafts({
-    env: draftEnv,
+    env: options.peer
+      ? { ...draftEnv, DISCORD_SENTRY_DRAFT_REPOS: '{"app":"org/Front","backend":"org/Server"}' }
+      : draftEnv,
     store,
     models,
     evidence: async () => {
       calls.push('lookup');
       if (options.closed && calls.filter((s) => s === 'lookup').length > 1) throw Error('inactive');
-      return { repo: git.repo, locations: ['stats.ts'], login: true, mismatch: false };
+      if (options.unavailable) throw Error('evidence');
+      const code = options.changed && calls.filter((s) => s === 'lookup').length > 1 ? '4101' : '4100';
+      return {
+        repo: git.repo,
+        details: {
+          code: options.code ?? code,
+          method: 'POST',
+          path: '/stats',
+          durationMs: calls.length,
+          ...options.details,
+        },
+        locations: ['stats.ts'],
+        login: true,
+        mismatch: false,
+      };
     },
     repositories: {
       sentryTarget: async (repo) => {
+        if (options.peer && repo === 'org/Server') {
+          if (options.peerFailure) throw Error('github 403');
+          let reads = 0;
+          return {
+            ...git,
+            repo,
+            files: async () => ({ [path]: 'export const required = request.body.date;' }),
+            snapshot: async () => ({
+              ...(await git.snapshot()),
+              sha: options.peerChanged && reads++ ? 'b' : 'a',
+            }),
+            publish: () => assert.fail(),
+          };
+        }
         assert.equal(repo, git.repo);
         calls.push('repository');
+        if (options.targetMissing) throw new Error('unknown repo');
         return git;
       },
     },
   });
   const access = { users: ['ops', 'writer'], writers: ['writer'], operators: ['ops'] };
-  return { ...fixture(t, { store, models, drafts, access }), calls, writes, inputs };
+  return { ...fixture(t, { store, models, drafts, access }), calls, writes, inputs, drafts };
 }
 
 test('TestFlight 분석 후 같은 스레드에 Draft PR 하나만 게시하고 원문이나 코드가 Discord에 노출되지 않는다', async (t) => {
   const f = draftFixture(t);
   const first = testFlight(f.message(prod1));
   await Promise.all([f.handle(first), f.handle(testFlight(f.message(prod2, '10000000000000005')))]);
-  assert.deepEqual(f.calls, ['analysis', 'lookup', 'repository', 'lookup', 'publish']);
+  assert.deepEqual(f.calls, ['lookup', 'analysis', 'repository', 'lookup', 'publish']);
   assert.equal(f.writes.length, 1);
+  assert.equal(f.inputs[0].details.code, '4100');
   assert.deepEqual(f.inputs[1].related, [path]);
   assert.match(f.inputs[1].incident.analysis, /첫 분석/);
   assert.match(f.sent.at(-1), /Draft PR.*draft\/1.*\n.*CI/);
@@ -539,6 +587,9 @@ test('분석 실패, 근거 변경, 원문 불일치, 허용 경로 이탈, 테�
   for (const options of [
     { failed: true },
     { closed: true },
+    { changed: true },
+    { peer: true, peerChanged: true },
+    { unavailable: true },
     { edits: [change] },
     { edits: [{ ...change, before: 'missing' }, testEdit] },
     { edits: [change, { ...testEdit, path: 'private/stats.test.ts' }] },
@@ -593,7 +644,7 @@ test('Sentry API에서 미해결 상태, 환경, 프로젝트 일치를 확인�
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(options.redirect, 'error');
     assert.equal(new URL(url).host, 'sentry.io');
-    return Response.json(url.endsWith('/123/') ? group : event);
+    return Response.json(new URL(url).pathname.endsWith('/123/') ? group : event);
   });
   const lookup = () =>
     sentryEvidence(
@@ -603,7 +654,21 @@ test('Sentry API에서 미해결 상태, 환경, 프로젝트 일치를 확인�
       { environment: 'user-dev', status: 400 },
       AbortSignal.timeout(5000),
     );
-  assert.deepEqual(await lookup(), { repo: 'org/Front', login: true, mismatch: true, locations: [] });
+  assert.deepEqual(await lookup(), {
+    repo: 'org/Front',
+    login: true,
+    mismatch: true,
+    locations: [],
+    details: {
+      method: 'POST',
+      path: '/auth/sign-in',
+      code: '4053',
+      status: '400',
+      version: undefined,
+      build: undefined,
+      stack: [],
+    },
+  });
   event.tags[0].value = 'production';
   await assert.rejects(lookup(), /evidence/);
   event.tags[0].value = 'user-dev';
@@ -613,4 +678,480 @@ test('Sentry API에서 미해결 상태, 환경, 프로젝트 일치를 확인�
   await assert.rejects(lookup(), /unknown repo/);
   group.status = 'resolved';
   await assert.rejects(lookup(), /inactive/);
+});
+
+test('권한 질문과 함께 보낸 수정 제안은 기존 PR 상태를 보존하고 양쪽 소스를 읽기만 한다', async (t) => {
+  const f = draftFixture(t, { peer: true });
+  await f.handle(f.message());
+  const before = f.store.get(card.id);
+  assert.equal(f.writes.length, 1);
+  assert.match(f.inputs.at(-1).comparison.answer, /필수 필드/);
+  assert.deepEqual(f.inputs.at(-1).comparison.contractSources, [
+    'export const required = request.body.date;',
+  ]);
+  assert.doesNotMatch(JSON.stringify([f.inputs.at(-1).sources, before, f.sent]), /request\.body\.date/);
+  await f.handle(
+    mention(f, '<@42> 각 repo에 접근할 수 있는 권한을 줬던거 같은데? 수정 제안해줘', 'suggest', 'writer'),
+  );
+  assert.match(f.sent.at(-1), /수정 제안.*대상 1개.*연관 저장소 1개\n날짜 형식/);
+  assert.doesNotMatch(f.sent.at(-1), /secret|rows|org|shared|발행 도구/);
+  assert.deepEqual(f.store.get(card.id), before);
+  assert.equal(f.writes.length, 1);
+});
+
+test('봇이 추가 질문을 보존하고 관측 개선은 별도 PR로 제안만 한다', async (t) => {
+  const f = draftFixture(t, {
+    question: '날짜 검증을 확인했습니다. 어느 화면에서 발생했나요?\nBearer private-token',
+  });
+  await f.handle(f.message());
+  await f.handle(mention(f, '<@42> 분석해서 Draft PR을 올려', 'again', 'writer'));
+  assert.match(f.sent.at(-1), /Draft PR 보류.*대상 1개/);
+  assert.match(f.sent.at(-1), /어느 화면/);
+  assert.match(f.sent.at(-1), /별도 PR 제안/);
+  assert.doesNotMatch(f.sent.at(-1), /private-token/);
+  assert.equal(f.writes.length, 0);
+  assert.match(f.store.get(card.id).reason, /어느 화면/);
+});
+
+test('상세 조회 실패에도 카드 분석은 진행하고 미검증 저장소에는 접근하지 않는다', async (t) => {
+  const f = draftFixture(t, { unavailable: true });
+  await f.handle(f.message());
+  assert.ok(f.calls.includes('analysis'));
+  assert.ok(!f.calls.includes('repository'));
+  assert.equal(f.writes.length, 0);
+});
+
+test('이벤트에서 경로, 서버 코드, 앱 빌드와 스택 위치만 남긴다', async (t) => {
+  const group = { id: '12', status: 'unresolved', project: { slug: 'app', id: '34' } };
+  const event = {
+    groupID: '12',
+    projectID: '34',
+    tags: [{ key: 'environment', value: 'alpha' }],
+    contexts: {
+      api: {
+        method: 'post',
+        url: 'https://private.test/v1/api/users/12345/voices/private?token=private#private',
+        status: 400,
+        responseCode: 4053,
+        requestBody: 'private',
+      },
+      app: { app_version: '1.2.3', app_build: '42' },
+    },
+    entries: [
+      {
+        type: 'exception',
+        data: {
+          values: [
+            {
+              stacktrace: {
+                frames: [
+                  { inApp: true, filename: '/private/file.ts', lineNo: 42 },
+                  { inApp: false, filename: 'private.java' },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ],
+  };
+  t.mock.method(globalThis, 'fetch', async (url) =>
+    Response.json(new URL(url).pathname.endsWith('/12/') ? group : event),
+  );
+  const read = () =>
+    sentryEvidence(
+      draftEnv,
+      { app: 'org/Front' },
+      '12',
+      { environment: 'alpha', status: 400 },
+      AbortSignal.timeout(1000),
+    );
+  const result = await read();
+  assert.deepEqual(result.details, {
+    method: 'POST',
+    path: '/v1/api/users/:id/voices/:id',
+    code: '4053',
+    status: '400',
+    version: '1.2.3',
+    build: '42',
+    stack: [{ file: 'file.ts', line: 42 }],
+  });
+  assert.equal(result.mismatch, false);
+  assert.doesNotMatch(JSON.stringify(result), /private|12345/);
+  event.contexts.api.url = '/auth/sign-in';
+  assert.equal((await read()).mismatch, true);
+  event.contexts.api.status = 500;
+  await assert.rejects(read(), /evidence/);
+});
+
+test('소스 조회 전 질문은 한 번 더 조사하고 게스트의 수정 제안은 실행하지 않는다', async (t) => {
+  const f = draftFixture(t, { early: true });
+  await f.handle(f.message());
+  assert.equal(f.writes.length, 1);
+  const count = f.inputs.length;
+  await f.handle(mention(f, '<@42> 수정 제안해줘', 'guest'));
+  assert.match(f.sent.at(-1), /권한/);
+  assert.equal(f.inputs.length, count);
+});
+
+test('부족한 정보 질문은 최신 이벤트와 원래 환경의 지표를 재조회하고 실제 통계와 카드 수를 구분한다', async (t) => {
+  let reads = 0;
+  const periods = [];
+  const f = fixture(t, {
+    readEvent: async (issue, card) => {
+      assert.equal(issue, '123');
+      assert.equal(card.environment, 'user-testflight-alpha');
+      reads++;
+      return {
+        details: { method: 'POST', path: '/stats', code: reads === 1 ? undefined : '4100' },
+        stats: { userCount: 2, count: 7 },
+        login: false,
+        mismatch: false,
+      };
+    },
+    readHttp: async (_, minutes) => {
+      periods.push(minutes);
+      return 'Grafana Tempo · alpha · 최근 ' + minutes + '분';
+    },
+  });
+  await f.handle(testFlight(f.message(prod1)));
+  await f.handle(mention(f, '<@42> 최근 30분 부족한 정보를 정리해줘', 'question'));
+  assert.deepEqual(periods, [60, 30]);
+  assert.equal(f.data.at(-1).card.details.code, '4100');
+  assert.match(f.sent.at(-1), /POST \/stats.*4100[\s\S]*7건.*2명[\s\S]*Discord 수신 1건/);
+  await f.handle(mention(f, '<@42> Sentry 없이 Grafana만 지금 확인', 'other'));
+  assert.equal(reads, 2);
+  assert.equal(f.data.at(-1).card.details, undefined);
+});
+
+test('일시적인 첫 분석 실패는 다음 알림에서 같은 스레드로 복구한다', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const options = { failed: true };
+  const f = draftFixture(t, options);
+  await f.handle(f.message());
+  options.failed = false;
+  now += 61000;
+  await f.handle(f.message(c1, '10000000000000007'));
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.writes.length, 1);
+});
+
+test('보류 후 재발은 새로운 근거가 있는 경우에만 조사하고 중단 명령을 지킨다', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const stop of [true, false]) {
+    const options = { question: '서버 오류 코드 확인 필요' };
+    const f = draftFixture(t, options);
+    await f.handle(f.message());
+    now += 61000;
+    await f.handle(f.message(c1, '10000000000000005'));
+    assert.equal(f.calls.filter((c) => c === 'repository').length, 1);
+    if (stop) await f.handle(mention(f, '<@42> 중단', 'halt', 'writer'));
+    now += 61000;
+    options.code = '4101';
+    options.question = null;
+    await f.handle(f.message(c1, '10000000000000006'));
+    assert.equal(f.writes.length, stop ? 0 : 1);
+    assert.equal(f.starts.length, 1);
+    assert.equal(f.store.get(card.id).state, stop ? 'stopped' : 'ready');
+  }
+});
+
+test('같은 Sentry 번호라도 user와 care 이벤트를 별도로 진단한다', async (t) => {
+  const f = fixture(t);
+  await f.handle(testFlight(f.message(prod1)));
+  await f.handle(testFlight(f.message(prod1, '10000000000000009'), 'care-testflight-alpha'));
+  assert.equal(f.starts.length, 2);
+  assert.equal(f.data.at(-1).environment, 'care-testflight-alpha');
+});
+
+test('알림 채널 답장은 원래 스레드에서 처리하고 모호한 변경 명령은 대상 목록만 반환한다', async (t) => {
+  const f = draftFixture(t, { question: '추가 확인 필요' });
+  const first = f.message();
+  await f.handle(first);
+  const replies = [];
+  const make = (content, id) => ({
+    ...mention(f, content, id, 'writer'),
+    channelId: c1,
+    channel: { id: c1, isThread: () => false },
+    client: { ...first.client, user: { id: '42' } },
+    reply: async (msg) => replies.push(msg),
+  });
+  await f.handle(make('<@42> Draft PR 올려', 'no-target'));
+  assert.match(replies.at(-1), /최근 24시간/);
+  const request = make('<@42> 각 repo 접근 권한 있어?', 'reference');
+  request.reference = { messageId: first.id, channelId: c1 };
+  await f.handle(request);
+  assert.match(replies.at(-1), /대상 알림/);
+  assert.match(f.sent.at(-1), /허용 파일 1개[\s\S]*쓰기 권한은 확인하지 않았습니다/);
+  await f.handle(make('<@42> 지금은 어때?', 'implicit'));
+  assert.equal(f.inputs.at(-1).request, '지금은 어때?');
+  assert.equal(f.writes.length, 0);
+});
+
+test('검사에 실패한 초안은 한 번 보완하고 연관 저장소 접근 거절 시 대상 조사까지 진행한 뒤 보류한다', async (t) => {
+  const f = draftFixture(t, { correct: true });
+  await f.handle(f.message());
+  assert.equal(f.writes.length, 1);
+  assert.match(f.inputs.at(-1).request, /직전 변경안 검사 실패/);
+  const partial = draftFixture(t, { peer: true, peerFailure: true });
+  await partial.handle(partial.message());
+  assert.equal(partial.writes.length, 0);
+  assert.match(partial.sent.at(-1), /대상 1개[\s\S]*연관 저장소 확인.*권한[\s\S]*날짜 형식/);
+});
+
+test('PR 응답 유실을 자동 복구하고 같은 커밋 CI를 한 번만 보고한다', async (t) => {
+  let n = 0;
+  const f = draftFixture(t, {
+    lost: true,
+    checks: (sha) => {
+      assert.equal(sha, 'b');
+      return ++n === 1 ? null : '통과';
+    },
+  });
+  await f.handle(f.message());
+  let time = Date.now();
+  const tick = sentryReporter({
+    drafts: f.drafts,
+    store: f.store,
+    enabled: true,
+    resolveThread: async (id) => f.threads.get(id),
+    now: () => time,
+  });
+  await tick();
+  assert.match(f.sent.at(-1), /발행 확인 완료/);
+  await Promise.all([tick(), tick()]);
+  time += 61000;
+  await tick();
+  await tick();
+  assert.equal(n, 2);
+  assert.equal(f.sent.filter((v) => v.includes('CI 통과')).length, 1);
+  assert.equal(f.writes.length, 1);
+  await f.handle(mention(f, '<@42> CI 결과 확인해줘', 'ci', 'ops'));
+  assert.match(f.sent.at(-1), /CI 통과/);
+});
+
+test('이전 버전 CI 응답은 새 커밋에 보고하지 않고 발행 불확실성은 끝없이 재시도하지 않는다', async (t) => {
+  const f = draftFixture(t, {
+    checks: () => {
+      const task = f.store.get(card.id);
+      task.pr.sha = 'new';
+      f.store.save(task);
+      return '통과';
+    },
+  });
+  await f.handle(f.message());
+  await sentryReporter({
+    drafts: f.drafts,
+    store: f.store,
+    enabled: true,
+    resolveThread: async (id) => f.threads.get(id),
+  })();
+  assert.equal(f.sent.filter((v) => v.includes('CI 통과')).length, 0);
+  const g = draftFixture(t, { lost: true, uncertain: true });
+  await g.handle(g.message());
+  let time = Date.now();
+  const tick = sentryReporter({
+    drafts: g.drafts,
+    store: g.store,
+    enabled: false,
+    resolveThread: async (id) => g.threads.get(id),
+    now: () => time,
+  });
+  for (let i = 0; i < 6; i++) {
+    time += 61000;
+    await tick();
+  }
+  assert.equal(g.writes.length, 1);
+  assert.equal(g.store.sentryJobs().length, 0);
+  assert.match(g.sent.at(-1), /발행 여부 미확인/);
+});
+
+test('상세 API에 프로젝트 ID가 없으면 환경별 목록의 동일 이벤트로 검증한다', async (t) => {
+  const eventID = 'a'.repeat(32);
+  const event = { eventID, groupID: '123', tags: [{ key: 'environment', value: 'alpha' }] };
+  let key = eventID;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const parsed = new URL(url);
+    assert.equal(parsed.searchParams.get('environment'), 'alpha');
+    if (parsed.pathname.endsWith('/123/'))
+      return Response.json({
+        id: '123',
+        status: 'unresolved',
+        project: { slug: 'app', id: 42 },
+        count: '8',
+        userCount: 3,
+      });
+    if (parsed.pathname.endsWith('/latest/')) return Response.json(event);
+    return Response.json([{ ...event, eventID: key, projectID: 42 }]);
+  });
+  const read = () =>
+    sentryEvidence(
+      draftEnv,
+      { app: 'org/Front' },
+      '123',
+      { environment: 'alpha' },
+      AbortSignal.timeout(5000),
+    );
+  assert.deepEqual((await read()).stats, { count: 8, userCount: 3 });
+  key = 'b'.repeat(32);
+  await assert.rejects(read(), /evidence/);
+});
+
+test('새 알림과 사용자 재요청이 없어도 보류된 건은 근거가 늘면 자동으로 이어서 처리한다', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const options = { question: '근거 부족' };
+  const f = draftFixture(t, options);
+  const msg = f.message();
+  await f.handle(msg);
+  assert.equal(f.writes.length, 0);
+  now += 121000;
+  await f.handle.recheck(msg.client);
+  assert.equal(f.writes.length, 0);
+  options.question = null;
+  options.code = '4101';
+  now += 601000;
+  await Promise.all([f.handle.recheck(msg.client), f.handle.recheck(msg.client)]);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.store.dueAlerts(now + 1000000).length, 0);
+});
+test('첫 분석 실패를 사용자 없이 자동 재시도하고 수동 중단과 재시도 상한을 지킨다', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const stop of [true, false]) {
+    const f = draftFixture(t, { failed: true });
+    const msg = f.message();
+    await f.handle(msg);
+    if (stop) await f.handle(mention(f, '<@42> 중단', 'stop', 'ops'));
+    for (let i = 0; i < 4; i++) {
+      now += 601000;
+      await f.handle.recheck(msg.client);
+    }
+    assert.equal(f.calls.filter((s) => s === 'analysis').length, stop ? 1 : 3);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('발행 없이 제안만 요청하면 대기 중인 자동 후속 발행을 취소하고 제안은 전달한다', async (t) => {
+  const options = { question: '보류' };
+  const f = draftFixture(t, options);
+  await f.handle(f.message());
+  options.question = null;
+  await f.handle(mention(f, '<@42> PR 없이 수정해줘', 'ask-no-pr', 'writer'));
+  assert.match(f.sent.at(-1), /수정 제안 · 소스 확인/);
+  assert.equal(f.store.get(card.id).state, 'stopped');
+  assert.equal(f.writes.length, 0);
+});
+
+test('발행 금지와 원인 분석을 함께 요청하면 자동 후속 작업을 취소하고 읽기만 한다', async (t) => {
+  for (const query of ['PR 없이 분석만 해줘', 'PR 올리지 말고 원인만 알려줘']) {
+    const options = { question: '보류' };
+    const f = draftFixture(t, options);
+    await f.handle(f.message());
+    options.question = null;
+    await f.handle(mention(f, '<@42> ' + query, 'hold', 'ops'));
+    assert.match(f.sent.at(-1), /수정 제안 · 소스 확인/);
+    assert.equal(f.store.get(card.id).state, 'stopped');
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('오류 코드 의미는 멤버도 질문할 수 있고 Sentry 제외 시 이전 근거만 읽는다', async (t) => {
+  const f = draftFixture(t);
+  await f.handle(f.message());
+  await f.handle(mention(f, '<@42> 코드 4053이 무슨 뜻이야?', 'meaning'));
+  assert.match(f.inputs.at(-1).request, /4053/);
+  const count = f.calls.filter((c) => c === 'lookup').length;
+  await f.handle(mention(f, '<@42> Sentry 빼고 코드 분석해줘', 'skip', 'writer'));
+  assert.match(f.sent.at(-1), /수정 제안 · 소스 확인/);
+  await f.handle(mention(f, '<@42> Sentry 빼고 Draft PR 올려줘', 'skip-pr', 'writer'));
+  assert.match(f.sent.at(-1), /발행에는 최신 이슈/);
+  assert.equal(f.calls.filter((c) => c === 'lookup').length, count);
+  assert.equal(f.writes.length, 1);
+});
+
+test('Grafana 권한과 Tempo 설정 오류를 외부 응답 원문 없이 구분한다', async (t) => {
+  const f = fixture(t, {
+    readGrafana: async () => 'Grafana 인증 또는 알림 읽기 권한을 확인해 주세요 (HTTP 403)',
+    readHttp: async () => 'Grafana에서 조회할 Tempo 데이터 소스를 하나로 지정해 주세요',
+  });
+  await f.handle(f.message());
+  assert.match(f.data[0].active, /HTTP 403 · 읽기 권한/);
+  assert.match(f.data[0].http, /데이터 소스 지정/);
+});
+
+test('TestFlight 로그인 거절은 경로와 코드가 일치하면 모델 호출 없이 분류하고 변경 요청도 읽기만 한다', async (t) => {
+  for (const [code, reason] of [
+    ['4052', '계정 조회 실패'],
+    ['4053', '비밀번호 불일치'],
+    ['4351', '로그인 불가 상태'],
+  ]) {
+    const f = draftFixture(t, {
+      peer: true,
+      details: {
+        method: 'POST',
+        path: '/v1/api/auth/sign-in',
+        status: '400',
+        code,
+        version: '1.0.5',
+        build: '2',
+      },
+    });
+    await f.handle(testFlight(f.message(prod1)));
+    assert.deepEqual(f.calls, ['lookup']);
+    assert.equal(f.inputs.length, 0);
+    assert.ok(f.sent.at(-1).includes(reason));
+    assert.match(f.sent[1], /POST \/v1\/api\/auth\/sign-in.*HTTP 400.*1\.0\.5.*빌드 2/);
+    await f.handle(mention(f, '<@42> 분석해서 Draft PR을 올려', 'known', 'writer'));
+    assert.match(f.sent.at(-1), /Draft PR 보류 · 소스 확인 · 대상 1개 · 연관 저장소 1개/);
+    assert.ok(f.sent.at(-1).includes(reason));
+    assert.equal(f.writes.length, 0);
+    if (code === '4052') assert.doesNotMatch(f.sent.join(' '), /비밀번호 불일치/);
+  }
+});
+
+test('다른 경로 또는 메서드, 미확인 상태와 후보 요청에만 있는 4052는 로그인으로 분류하지 않는다', async (t) => {
+  for (const patch of [
+    { path: '/care-recipients/lookup' },
+    { method: 'GET' },
+    { status: undefined },
+    { path: undefined, httpCandidates: [{ method: 'POST', path: '/v1/api/auth/sign-in' }] },
+  ]) {
+    const f = draftFixture(t, {
+      question: '조건을 확인 중입니다.',
+      details: { method: 'POST', path: '/v1/api/auth/sign-in', status: '400', code: '4052', ...patch },
+    });
+    await f.handle(f.message());
+    assert.ok(f.inputs.length > 0);
+    assert.doesNotMatch(f.sent.join(' '), /로그인 계정 조회 실패/);
+  }
+});
+
+test('앱 저장소 연결이 끊겨도 서버에서 확인한 조건과 실제 이벤트를 남긴다', async (t) => {
+  const f = draftFixture(t, { peer: true, targetMissing: true });
+  await f.handle(f.message());
+  assert.match(
+    f.sent.at(-1),
+    /대상 저장소 확인.*설치 목록[\s\S]*연관 저장소 확인 · 필수 필드[\s\S]*오류 코드 4100/,
+  );
+  assert.doesNotMatch(f.sent.join('\n'), /request\.body|org\/Server|stats.ts/);
+  assert.equal(f.writes.length, 0);
+});
+
+test('수정 제안 뒤 질문은 같은 작성자의 공개 요약만 이어받고 변함없는 지표는 반복하지 않는다', async (t) => {
+  const f = draftFixture(t, { peer: true });
+  await f.handle(f.message());
+  await f.handle(mention(f, '<@42> 수정 제안해줘', 'proposal', 'writer'));
+  await f.handle(mention(f, '<@42> 그럼 뭘 고치면 돼?', 'next', 'writer'));
+  assert.match(f.inputs.at(-1).history.at(-1).answer, /날짜 형식을 검증/);
+  assert.doesNotMatch(JSON.stringify(f.inputs.at(-1).history), /secret|rows|request.body|발행 도구/);
+  await f.handle(mention(f, '<@42> 왜 그래?', 'again', 'writer'));
+  assert.match(f.sent.at(-1), /재조회 결과 · 직전과 동일/);
+  await f.handle(mention(f, '<@42> 상세 내역 알려줘', 'full', 'writer'));
+  assert.match(f.sent.at(-1), /Sentry 최신 이벤트/);
+  await f.handle(mention(f, '<@42> 왜 그래?', 'other', 'ops'));
+  assert.deepEqual(f.inputs.at(-1).history, []);
+  assert.match(f.sent.at(-1), /Sentry 최신 이벤트/);
 });

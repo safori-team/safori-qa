@@ -103,6 +103,21 @@ export async function github(env, api, identify) {
   }
   const ref = async (branch, signal) => (await api('/git/ref/heads/' + branch, signal)).object.sha;
   const pull = (number, signal) => api('/pulls/' + number, signal);
+  // Expo의 그룹·동적 화면 파일은 조회만 허용한다. 발행 조건은 기존 allowed로 다시 검사한다.
+  function readable(path) {
+    if (allowed(path, prefixes)) return true;
+    if (
+      !/^apps\/(?:user|care)\/app\//.test(path) ||
+      !/\.tsx?$/.test(path) ||
+      path.length >= 220 ||
+      !prefixes.some((p) => p.endsWith('/') && path.startsWith(p))
+    )
+      return false;
+    const normalized = path
+      .replace(/(^|\/)\(([\w-]+)\)(?=\/)/g, '$1$2')
+      .replace(/\/\[([a-zA-Z_]\w*)\](?=\/|\.tsx?$)/g, '/$1');
+    return allowed(normalized, ['apps/']);
+  }
   async function snapshot(task, signal) {
     const baseSha = await ref(base, signal);
     if (task.pr) {
@@ -121,9 +136,7 @@ export async function github(env, api, identify) {
     const commit = await api('/git/commits/' + sha, signal);
     const tree = await api('/git/trees/' + commit.tree.sha + '?recursive=1', signal);
     if (tree.truncated) throw new Error('tree truncated');
-    const entries = tree.tree.filter(
-      (f) => f.mode === '100644' && allowed(f.path, prefixes) && f.size <= 48000,
-    );
+    const entries = tree.tree.filter((f) => f.mode === '100644' && readable(f.path) && f.size <= 48000);
     return { sha, baseSha, entries, existing: new Set(tree.tree.map((entry) => entry.path)) };
   }
   async function files(snapshot, paths, signal) {
@@ -271,7 +284,21 @@ export async function github(env, api, identify) {
     const runs = result.check_runs;
     if (!runs.length || result.total_count > runs.length || runs.some((r) => r.status !== 'completed'))
       return null;
-    return runs.every((r) => r.conclusion === 'success') ? '통과' : '확인 필요';
+    const passed = runs.filter((r) => r.conclusion === 'success').length;
+    if (passed === runs.length) return '통과 · ' + passed + '개 성공';
+    const failed = runs.filter((r) =>
+      ['failure', 'timed_out', 'action_required', 'startup_failure'].includes(r.conclusion),
+    ).length;
+    return (
+      (failed ? '실패' : '확인 필요') +
+      ' · 성공 ' +
+      passed +
+      '개, 실패·조치 필요 ' +
+      failed +
+      '개, 기타 ' +
+      (runs.length - passed - failed) +
+      '개'
+    );
   }
   return { repo, base, prefixes, snapshot, files, review, publish, reconcile, checks };
 }

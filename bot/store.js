@@ -37,6 +37,27 @@ export function openStore(path) {
       db
         .prepare("SELECT count(*) AS total FROM events WHERE id GLOB 'sentry-discord:*' AND received >= ?")
         .get(since).total,
+    dueAlerts: (now) =>
+      db
+        .prepare(
+          `
+      SELECT a.thread FROM alert_chats a
+      LEFT JOIN tasks t ON t.thread=a.thread
+      WHERE a.actor='' AND json_extract(a.body,'$.nextCheck')<=?
+      AND a.updated>=? AND (
+         (t.thread IS NULL AND json_extract(a.body,'$.failed')=1)
+         OR (json_extract(t.body,'$.state')='handoff' AND json_extract(t.body,'$.retryable')=1
+             AND json_extract(t.body,'$.version')<3 AND json_extract(t.body,'$.pr') IS NULL AND json_extract(t.body,'$.pending') IS NULL))
+      ORDER BY a.updated LIMIT 5
+    `,
+        )
+        .all(now, now - 3600000),
+    recentGroups: (channel, since) =>
+      db
+        .prepare(
+          'SELECT thread,total,updated FROM discord_alert_groups WHERE channel=? AND updated>=? ORDER BY updated DESC LIMIT 25',
+        )
+        .all(channel, since),
     discordGroup: (key) => db.prepare('SELECT * FROM discord_alert_groups WHERE key=?').get(key),
     hasAlert: (thread) => !!db.prepare('SELECT 1 FROM events WHERE id=?').get('sentry-discord:' + thread),
     alertChat(thread, actor = '') {
@@ -67,6 +88,19 @@ export function openStore(path) {
         .prepare('UPDATE discord_alert_groups SET total=total+1, updated=? WHERE key=? RETURNING total')
         .get(Date.now(), key).total;
     },
+    sentryJobs: () =>
+      db
+        .prepare(
+          `
+      SELECT body FROM tasks WHERE updated >= ?
+      AND json_extract(body,'$.sentry.issue') IS NOT NULL
+      AND json_extract(body,'$.state') IN ('ready','handoff')
+      AND (json_extract(body,'$.pending.sha') IS NOT NULL OR json_extract(body,'$.pr.sha') IS NOT NULL)
+      AND json_extract(body,'$.poll.done') IS NOT 1
+    `,
+        )
+        .all(Date.now() - 86400000)
+        .map((row) => JSON.parse(row.body)),
     published: () =>
       db
         .prepare(

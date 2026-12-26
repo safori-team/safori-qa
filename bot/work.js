@@ -6,6 +6,25 @@ import { scrub } from './policy.js';
 
 const testFile = (path) => /(^|\/)(test|tests|__tests__)\/|\.test\.|Test\.java$/.test(path);
 
+// 모델이 근거를 생략하더라도 서버에서 확인한 경로와 조회 결과를 답변에 남긴다.
+function withEvidence(text, { files, skipped, observed }) {
+  const lines = [];
+  if (files.length) {
+    const shown = files.slice(0, 3);
+    const rest = files.length - shown.length;
+    lines.push('확인한 소스 · ' + shown.join(', ') + (rest ? ' 외 ' + rest + '개' : ''));
+  }
+  if (skipped) lines.push('민감정보 또는 크기 제한으로 제외 · ' + skipped + '개');
+  for (const [name, result] of Object.entries(observed)) {
+    const summary = result.split('\n')[0].slice(0, 125);
+    if (!text.includes(summary)) lines.push(name + ' · ' + summary);
+  }
+  if (!lines.length) return text;
+  const footer = '\n\n' + lines.join('\n');
+  const limit = 1750 - footer.length;
+  return (text.length > limit ? text.slice(0, limit - 1) + '…' : text) + footer;
+}
+
 // 도구 호출이나 셸 문자열 대신 허용된 소스의 정확한 부분 문자열만 교체한다.
 export function editFiles(edits, sources, snapshot, prefixes) {
   if (!Array.isArray(edits) || !edits.length || edits.length > 10) throw new Error('invalid edits');
@@ -107,7 +126,9 @@ export function createWorker({ models, git, verify, publishEnabled }) {
       phase,
       suggestOnly: decision.suggestOnly || (action === 'change' && !verify),
     });
-    if (output.question || output.needsRepository) return output;
+    if (output.needsRepository) return output;
+    if (output.question) return { question: withEvidence(output.question, output.evidence) };
+    if (output.answer) output.answer = withEvidence(output.answer, output.evidence);
     if (review) {
       const pr = data.pr;
       return (

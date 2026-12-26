@@ -55,7 +55,7 @@ async function discover(env) {
   return result;
 }
 
-export function selectRepo(entries, org, text, pinned, profiles) {
+function matchesFor(entries, org, text, profiles) {
   const byName = new Map(entries.map((r) => [lower(r.name), r]));
   const matches = new Set();
   const explicit =
@@ -63,6 +63,7 @@ export function selectRepo(entries, org, text, pinned, profiles) {
   for (const m of text.matchAll(explicit)) {
     const owner = m[1] ?? m[3],
       name = (m[2] ?? m[4]).replace(/\.git$/i, '');
+    if (!m[1] && byName.has(lower(owner)) && byName.has(lower(name))) continue;
     if (!m[1] && lower(owner) !== lower(org) && /\.(?:java|jsx?|tsx?|py|md)$/i.test(name)) continue;
     if (lower(owner) !== lower(org) || !byName.has(lower(name))) throw new Error('unknown repo');
     matches.add(byName.get(lower(name)));
@@ -74,6 +75,11 @@ export function selectRepo(entries, org, text, pinned, profiles) {
       if (tokens.has(lower(alias)) || (/[가-힣]/.test(alias) && text.includes(alias))) matches.add(r);
     }
   }
+  return matches;
+}
+
+export function selectRepo(entries, org, text, pinned, profiles) {
+  const matches = matchesFor(entries, org, text, profiles);
   if (matches.size > 1) throw new Error('multiple repos');
   const chosen = [...matches][0];
   if (!pinned) return chosen;
@@ -107,7 +113,10 @@ export function registry(env, models, load = discover) {
   async function select(text, task, event, action) {
     const pinned = task?.repo || (task?.incident ? env.INCIDENT_REPOSITORY : null);
     if (task?.incident && !pinned) throw new Error('unknown repo');
-    const selected = selectRepo(await list(), env.TASK_ORG, text, pinned, profiles);
+    return authorize(selectRepo(await list(), env.TASK_ORG, text, pinned, profiles), event, action);
+  }
+
+  function authorize(selected, event, action) {
     if (selected?.private && !event.privateThread) {
       const channel = profiles[selected.full]?.publicThreadReadChannel;
       if (
@@ -126,10 +135,61 @@ export function registry(env, models, load = discover) {
     }
     return selected?.full;
   }
+  // 여러 저장소는 읽기 전용으로만 비교한다. 변경·장애·PR은 기존 단일 대상 규칙을 따른다.
+  async function readTargets(text, task, event, action) {
+    if (
+      event.memberOnly ||
+      !event.mentioned ||
+      event.auto ||
+      !['inspect', 'access'].includes(action) ||
+      task?.incident ||
+      task?.pr ||
+      task?.pending ||
+      task?.reviewNumber
+    )
+      return [];
+    const entries = await list();
+    const matches = matchesFor(entries, env.TASK_ORG, text, profiles);
+    const visible = entries.filter((item) => !item.private && !item.archived);
+    const all =
+      /(?:각|모든|전체|연결된|접근\s*가능한)\s*(?:repo|저장소|레포)|(?:repo|저장소|레포)(?:를|가|는|에)?\s*(?:모두|전부|전체|목록|리스트|별)/iu.test(
+        text,
+      );
+    if (!matches.size && all) {
+      for (const item of visible) matches.add(item);
+    }
+    if (!matches.size && !task?.repo && !all) {
+      // 등록한 프로필과 명확한 기능 단서가 모두 있을 때만 자동 선택한다.
+      const candidates = visible.filter((item) => Object.hasOwn(profiles, item.full));
+      const roles = [
+        [
+          /프론트|클라이언트|안드로이드|테스트플라이트|testflight|앱\s*화면|\b(?:ios|android|frontend)\b/iu,
+          /(?:^|[-_])front(?:end)?$/i,
+        ],
+        [/백엔드|서버\s*(?:코드|저장소|구현|로직)|컨트롤러|\bbackend\b/iu, /(?:^|[-_])(?:server|backend)$/i],
+        [/홈페이지|웹사이트|웹\s*프론트/iu, /(?:^|[-_])web$/i],
+      ];
+      for (const [cue, suffix] of roles) {
+        if (!cue.test(text)) continue;
+        const role = candidates.filter((item) => suffix.test(item.name));
+        if (role.length === 1) matches.add(role[0]);
+      }
+    }
+    if (!matches.size || (task?.repo && ![...matches].some((item) => item.full === task.repo))) return [];
+    return [...matches].map((item) => authorize(item, event, action));
+  }
   function mentions(text) {
     const tokens = lower(text).match(/[a-z0-9_.-]+/g) ?? [];
     const prefix = lower(env.TASK_ORG).split('-')[0] + '-';
-    if (tokens.some((token) => token.startsWith(prefix) || token === lower(env.TASK_ORG))) return true;
+    if (
+      tokens.some(
+        (token) =>
+          token.startsWith(prefix) ||
+          token === lower(env.TASK_ORG) ||
+          /[-_](?:front|frontend|server|backend|web|qa)$/.test(token),
+      )
+    )
+      return true;
     if (cache?.some((item) => tokens.includes(lower(item.name)))) return true;
     return Object.entries(profiles).some(
       ([repo, profile]) =>
@@ -194,5 +254,5 @@ export function registry(env, models, load = discover) {
       throw new Error('unknown repo');
     return (await target(repo, 'change')).git;
   }
-  return { list, select, target, sentryTarget, work, mentions, choices };
+  return { list, select, readTargets, target, sentryTarget, work, mentions, choices };
 }

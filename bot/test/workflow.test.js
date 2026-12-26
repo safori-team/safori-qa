@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { openStore } from '../store.js';
 import { createTasks } from '../tasks.js';
 import { createWorker } from '../work.js';
+import { runWorkflow } from '../workflow.js';
 import { registry } from '../repositories.js';
 import { intent } from '../policy.js';
 import { github, githubPermissions } from '../github.js';
@@ -146,7 +147,8 @@ test('프로젝트 변경 가능성은 저장소를 먼저 묻고 원래 질문�
   assert.deepEqual(f.inputs, []);
   await f.send('demo-server');
   assert.ok(f.inputs[0].request.includes(question));
-  assert.match(f.inputs[1].prompt, /아직 소스를 확인하지 않았다/);
+  assert.deepEqual(f.inputs[1].sources, { [path]: source });
+  assert.match(f.inputs[2].prompt, /중복/);
   assert.doesNotMatch(f.inputs.at(-1).prompt, /아직 소스를 확인하지 않았다/);
   assert.deepEqual(f.calls, ['snapshot', path]);
   assert.match(f.sent.at(-1), /demo-server · aaaaaaaa/);
@@ -170,13 +172,231 @@ test('일반 질문도 근거가 필요하면 모델이 저장소 지정을 요�
   assert.equal(f.writes.length, 0);
 });
 
-test('조사 중 소스를 읽기 전에 계속 일반론을 답하면 한 번만 재시도하고 대상을 좁혀 묻는다', async (t) => {
-  const f = fixture(t, [{ question: '원문 첨부 부탁드립니다' }, '원문이 없어 확인하지 못합니다']);
+test('허용 목록에서 관련 파일을 찾지 못하고 모델이 일반론을 답하면 한 번만 재시도하고 대상을 좁혀 묻는다', async (t) => {
+  const f = fixture(t, [{ question: '원문 첨부 부탁드립니다' }, '원문이 없어 확인하지 못합니다'], {
+    entries: [{ path: 'src/chat.js' }, { path: 'src/voice.js' }],
+  });
   await f.send('demo-server 통계 코드 확인해 줘');
   assert.equal(f.inputs.length, 2);
   assert.deepEqual(f.calls, ['snapshot']);
-  assert.match(f.sent.at(-1), /기능 이름이나 경로/);
-  assert.doesNotMatch(f.sent.join(' '), /원문/);
+  assert.match(f.sent.at(-1), /기능 이름과 동작/);
+  assert.doesNotMatch(f.sent.join(' '), /원문|경로/);
+});
+
+test('파일을 직접 요청해도 첫 페이지 밖의 통계 소스를 자동 조회하고, 조사한 범위를 보낸다', async (t) => {
+  const entries = Array.from({ length: 901 }, (_, i) => ({ path: 'src/file' + i + '.js' }));
+  entries.push({ path });
+  const f = fixture(t, [{ question: '파일을 첨부해 주세요' }, '빈 값은 오류를 일으킵니다'], { entries });
+  await f.send('demo-server 통계 코드 확인해 줘');
+  assert.ok(!f.inputs[0].files.paths.includes(path));
+  assert.deepEqual(f.inputs[0].candidates, [path]);
+  assert.deepEqual(f.calls, ['snapshot', path]);
+  assert.deepEqual(f.inputs.at(-1).sources, { [path]: source });
+  assert.match(f.sent.at(-1), /확인한 소스 · src\/stats.js/);
+  assert.doesNotMatch(f.sent.join(' '), /첨부/);
+  assert.equal(f.store.get('thread').state, 'ready');
+});
+
+test('허용된 형식의 없는 경로와 반복 조회는 한 번 복구하고, 금지 경로는 재시도하지 않는다', async (t) => {
+  for (const response of [
+    [{ tool: 'feature.read', paths: ['src/statistics.js'] }],
+    [read, read],
+    [read, '{"tool":'],
+  ]) {
+    const f = fixture(t, [...response, '통계 오류 조건을 확인했습니다']);
+    await f.send('demo-server 통계 코드 확인해 줘');
+    assert.deepEqual(f.calls, ['snapshot', path]);
+    assert.deepEqual(f.inputs.at(-1).sources, { [path]: source });
+    assert.match(f.sent.at(-1), /통계 오류 조건/);
+    assert.equal(f.writes.length, 0);
+  }
+  for (const file of ['src/auth/service.js', 'src/../stats.js', 'private/stats.js']) {
+    const f = fixture(t, [{ tool: 'feature.read', paths: [file] }, read]);
+    await f.send('demo-server 통계 코드 확인해 줘');
+    assert.deepEqual(f.calls, ['snapshot']);
+    assert.equal(f.inputs.length, 1);
+  }
+});
+
+test('Sentry 오류 코드와 스택 위치를 근거로 서버 오류 정의와 구현을 조사한다', async () => {
+  const definitions = 'src/main/java/common/exception/ErrorStatus.java';
+  const service = 'src/main/java/StatsService.java';
+  const files = {
+    'src/main/java/StatsController.java': 'class StatsController {}',
+    [definitions]: 'DATE_RANGE_INVALID_WEEK(BAD_REQUEST, 4003, "invalid week")',
+    [service]: 'if (week == null) throw new Error();',
+  };
+  const inputs = [];
+  const result = await runWorkflow({
+    exec: async (_, input) => {
+      inputs.push(structuredClone(input));
+      return !input.sources[service]
+        ? JSON.stringify({ question: '부족한 정보를 알려 주세요' })
+        : '주차 범위 확인이 필요합니다.';
+    },
+    data: {
+      request: '부족한 정보를 정리해줘',
+      incident: {
+        card: { details: { path: '/stats', code: '4003', stack: [{ file: 'StatsService.java' }] } },
+      },
+    },
+    git: {
+      repo,
+      prefixes: ['src/'],
+      snapshot: async () => ({ sha, entries: Object.keys(files).map((path) => ({ path })) }),
+      files: async (_, [file]) => ({ [file]: files[file] }),
+    },
+    signal: AbortSignal.timeout(1000),
+    action: 'inspect',
+    phase: () => {},
+  });
+  assert.deepEqual(inputs[0].candidates.slice(0, 2), [definitions, service]);
+  assert.deepEqual(Object.keys(inputs[0].sources), [
+    definitions,
+    service,
+    'src/main/java/StatsController.java',
+  ]);
+  assert.match(result.answer, /주차 범위/);
+  assert.doesNotMatch(result.answer, /ErrorStatus|StatsService/);
+});
+
+test('HTTP 후보는 검색에만 참고하고 해당 오류에 일치하는 코드의 구현을 우선 조사한다', async () => {
+  const definition = 'src/ErrorStatus.java';
+  const files = {
+    [definition]: 'CHAT_NOT_FOUND(BAD_REQUEST, 4200, "chat"),\nVOICE_NOT_FOUND(BAD_REQUEST, 4150, "voice")',
+    'src/ChatService.java': 'class ChatService {}',
+    'src/VoiceService.java': 'class VoiceService {}',
+    'src/SignInUseCase.java': 'class SignInUseCase {}',
+  };
+  const card = {
+    login: false,
+    mismatch: false,
+    details: {
+      code: '4150',
+      httpCandidates: [{ path: '/v1/api/auth/sign-in', method: 'POST', status: '400' }],
+    },
+  };
+  await runWorkflow({
+    exec: async (prompt, input) => {
+      assert.match(prompt, /httpCandidates.*단정하지 않는다/);
+      assert.equal(input.incident.card.details.path, undefined);
+      assert.equal(input.incident.card.login, false);
+      assert.deepEqual(Object.keys(input.sources), [
+        definition,
+        'src/VoiceService.java',
+        'src/SignInUseCase.java',
+      ]);
+      return '후보는 실제 경로로 확정할 수 없습니다';
+    },
+    data: { request: '부족한 정보를 정리해줘', incident: { card } },
+    git: {
+      repo,
+      prefixes: ['src/'],
+      snapshot: async () => ({ sha, entries: Object.keys(files).map((path) => ({ path })) }),
+      files: async (_, [file]) => ({ [file]: files[file] }),
+    },
+    signal: AbortSignal.timeout(1000),
+    action: 'inspect',
+    phase: () => {},
+  });
+});
+
+test('오류 코드 정의만 조회했으면 변경을 허용하지 않고 미확인 범위를 남긴다', async () => {
+  const file = 'src/ErrorStatus.java';
+  const result = await runWorkflow({
+    exec: async () => JSON.stringify({ edits: [{ path: file, before: '4003', after: '4004' }] }),
+    data: { request: '이 오류 수정해 줘', incident: { card: { details: { code: '4003' } } } },
+    git: {
+      repo,
+      prefixes: ['src/'],
+      snapshot: async () => ({ sha, entries: [{ path: file }] }),
+      files: async () => ({ [file]: 'DATE_RANGE_INVALID_WEEK(BAD_REQUEST, 4003, "invalid week")' }),
+    },
+    signal: AbortSignal.timeout(1000),
+    action: 'change',
+    phase: () => {},
+  });
+  assert.equal(result.edits, undefined);
+  assert.match(result.question, /호출부와 거절 조건/);
+});
+
+test('파일 경로 없이 일기, 음성, 로그인 기능명으로도 자동 조사를 시작한다', async (t) => {
+  const cases = {
+    일기: 'src/DiaryService.java',
+    음성: 'src/voice-screen.tsx',
+    로그인: 'src/SignInUseCase.java',
+  };
+  for (const [keyword, file] of Object.entries(cases)) {
+    const f = fixture(t, [{ question: '원문 요청' }, '입력 조건을 확인했습니다'], {
+      entries: Object.values(cases).map((path) => ({ path })),
+    });
+    await f.send('demo-server ' + keyword + ' 코드 분석해줘');
+    assert.deepEqual(f.calls, ['snapshot', file]);
+    assert.ok(f.sent.at(-1).includes(file));
+  }
+});
+
+test('사용자가 요청해 미리 조회한 Sentry를 모델이 다시 요청해도 재호출 없이 기존 결과로 조사한다', async (t) => {
+  const f = fixture(t, [{ tool: 'sentry' }, '빈 값 처리 시 예외가 발생합니다']);
+  await f.send('demo-server Sentry 오류와 통계 코드 분석해 줘');
+  assert.deepEqual(f.calls, ['sentry', 'snapshot', path]);
+  assert.match(f.sent.at(-1), /Sentry 수신 0건/);
+  assert.match(f.sent.at(-1), /확인한 소스/);
+});
+
+test('기능명이 파일명과 달라도 모델이 좁힌 검색 결과를 그대로 읽고 조사한다', async (t) => {
+  const target = 'src/feedback.js';
+  const f = fixture(
+    t,
+    [
+      { tool: 'feature.find', query: 'feedback' },
+      { question: '해당 파일의 내용을 보내 주세요' },
+      '의견을 저장합니다',
+    ],
+    { entries: [{ path }, { path: target }] },
+  );
+  await f.send('demo-server 의견 처리 코드 확인해 줘');
+  assert.deepEqual(f.calls, ['snapshot', target]);
+  assert.deepEqual(f.inputs.at(-1).sources, { [target]: source });
+  assert.match(f.sent.at(-1), /src\/feedback.js/);
+  assert.doesNotMatch(f.sent.join(' '), /보내 주세요/);
+});
+
+test('경로가 없는 AxiosError에서 민감한 후보를 제외하고 요청과 Sentry 전송 코드를 조사한다', async () => {
+  const entries = [
+    'features/notification.ts',
+    'apps/care/axios/telemetry.ts',
+    'shared/axios/client.ts',
+    'shared/axios/axios.method.ts',
+    'shared/axios/telemetry.ts',
+  ].map((path) => ({ path }));
+  let inspected;
+  const result = await runWorkflow({
+    exec: async (_, input) => {
+      inspected = Object.keys(input.sources);
+      return inspected.length
+        ? '경로와 오류 코드 수집을 검토했습니다.'
+        : JSON.stringify({ question: '요청 경로가 필요합니다' });
+    },
+    data: {
+      request: 'Sentry 알림의 원인을 분석해줘',
+      incident: { card: { error: 'AxiosError', status: 400, environment: 'user-testflight-alpha' } },
+    },
+    git: {
+      repo,
+      prefixes: ['apps/', 'features/', 'shared/'],
+      snapshot: async () => ({ sha, entries }),
+      files: async (_, [file]) => {
+        if (file.endsWith('/client.ts')) throw new Error('sensitive file');
+        return { [file]: source };
+      },
+    },
+    signal: AbortSignal.timeout(1000),
+    action: 'inspect',
+    phase: () => {},
+  });
+  assert.deepEqual(inspected, ['shared/axios/telemetry.ts', 'shared/axios/axios.method.ts']);
+  assert.equal(result.evidence.skipped, 1);
 });
 
 test('명시한 두 서비스의 결과를 확보하고 AI가 추가로 경로 검색과 코드 조회를 선택하면 검증 후 같은 Draft PR을 갱신한다', async (t) => {
@@ -263,6 +483,9 @@ test('AI가 추가 근거를 고를 때 직접 실패한 서비스의 응답과 
   assert.match(f.inputs.at(-1).observed.sentry, /조회 실패/);
   assert.doesNotMatch(JSON.stringify([f.inputs, f.sent]), /private endpoint/);
   assert.match(f.sent.at(-1), /demo-server · aaaaaaaa\nsrc\/stats/);
+  assert.match(f.sent.at(-1), /sentry · 조회 실패/);
+  assert.match(f.sent.at(-1), /제외 · 1개/);
+  assert.doesNotMatch(f.sent.at(-1), /contact.js/);
   assert.equal(f.writes.length + f.tests.length, 0);
 });
 
@@ -400,7 +623,7 @@ test('명령 실행, 직접 발행, 임의 URL, 제외한 서비스, 운영자 �
     ['코드 확인해 줘', [{ tool: 'cloudflare' }], []],
     ['코드 확인해 줘', [{ tool: 'feature.read', paths: ['.env'] }], []],
     ['코드 확인해 줘', [{ tool: 'feature.read', paths: Array(7).fill(path) }], []],
-    ['코드 확인해 줘', [read, read], [path]],
+    ['코드 확인해 줘', [read, read, read], [path]],
     ['코드 확인해 줘', [read, fix], [path]],
     ['코드 확인해 줘', [{ tool: 'feature.find', query: '', offset: -1 }], []],
     ['코드 확인해 줘', Array.from({ length: 9 }, (_, i) => ({ tool: 'feature.find', query: String(i) })), []],

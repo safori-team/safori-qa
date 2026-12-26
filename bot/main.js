@@ -13,6 +13,8 @@ import { httpMetricsReader } from './tempo.js';
 import { cloudflareReader } from './cloudflare.js';
 import { createAlerts } from './alerts.js';
 import { sentryDiscord, sentryDiscordSettings } from './sentry-discord.js';
+import { sentryEvidence } from './sentry-query.js';
+import { sentryReporter, checksEnabled } from './sentry-report.js';
 import { createSentryDrafts } from './sentry-drafts.js';
 
 process.umask(0o077);
@@ -88,10 +90,16 @@ const readGrafana = grafanaReader(env);
 const readHttp = httpMetricsReader(env);
 // 운영 카드는 별도의 조회 범위와 Tempo 캐시를 사용한다. alpha 폴러와 자동 수정 설정은 공유하지 않는다.
 const prod = { ...env, ALERT_ENV: 'prod', ALERT_ENVIRONMENTS: 'prod,production' };
+const drafts = createSentryDrafts({ env, store, repositories, models });
 const handleSentry = sentryDiscord({
   config: sentryConfig,
   access: config,
-  drafts: createSentryDrafts({ env, store, repositories, models }),
+  drafts,
+  readEvent:
+    drafts?.lookup ??
+    (env.SENTRY_READ_TOKEN && env.SENTRY_PROJECT
+      ? (issue, card, signal) => sentryEvidence(env, { [env.SENTRY_PROJECT]: null }, issue, card, signal)
+      : undefined),
   store,
   models,
   readGrafana,
@@ -120,6 +128,42 @@ client.once(Events.ClientReady, async () => {
   if (root?.type !== ChannelType.GuildText || root.guildId !== config.guild) throw new Error('check channel');
   store.clean();
   setInterval(() => store.clean(), 86400000).unref();
+  if (sentryConfig) {
+    setInterval(
+      () => handleSentry.recheck(client).catch(() => console.error('Sentry recheck failed')),
+      60000,
+    ).unref();
+  }
+  if (drafts && sentryConfig) {
+    const tick = sentryReporter({
+      drafts,
+      store,
+      enabled: checksEnabled(env),
+      resolveThread: async (id, sentry) => {
+        const context = store.alertChat(id);
+        if (
+          !store.hasAlert(id) ||
+          context?.channel !== sentry.channel ||
+          context.issue !== sentry.issue ||
+          !(context.environment === 'alpha' ? sentryConfig.channels : sentryConfig.production).has(
+            sentry.channel,
+          )
+        )
+          return;
+        const thread = await client.channels.fetch(id);
+        if (
+          thread?.type === ChannelType.PublicThread &&
+          thread.id === id &&
+          thread.guildId === config.guild &&
+          thread.parentId === sentry.channel &&
+          !thread.locked &&
+          !thread.archived
+        )
+          return thread;
+      },
+    });
+    setInterval(() => tick().catch(() => console.error('Sentry report failed')), 60000).unref();
+  }
   if ((git || repositories) && env.REPORT_CHECKS === 'true') {
     setInterval(async () => {
       for (const task of store.published()) {
@@ -192,7 +236,12 @@ client.once(Events.ClientReady, async () => {
 client.on(Events.MessageCreate, async (message) => {
   if (!root) return;
   try {
-    if (message.author?.bot || (message.channel.isThread() && message.channel.parentId !== config.channel))
+    if (
+      message.author?.bot ||
+      (message.channel.isThread() && message.channel.parentId !== config.channel) ||
+      (message.channelId !== config.channel &&
+        (sentryConfig?.channels.has(message.channelId) || sentryConfig?.production.has(message.channelId)))
+    )
       return await handleSentry(message);
     await tasks.receive(inbound(message, config));
   } catch {
