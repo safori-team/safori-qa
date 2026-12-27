@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { reviewedIos } from './verification.js';
 import { loginCase, loginAnswer, wantsImpact, testDraftRequest, releaseQuestion } from './sentry-login.js';
 import { httpMinutes } from './tempo.js';
 import { monitoringScope } from './monitoring.js';
@@ -174,6 +175,7 @@ export function sentryDiscord({
   productionReaders,
   drafts,
   readEvent = drafts?.lookup,
+  iosEvidence = reviewedIos,
   access,
 }) {
   let running = 0;
@@ -388,6 +390,20 @@ export function sentryDiscord({
         (decision.action === 'review' || statusQuestion.test(text)));
     if (event.implicit && (decision.write || decision.noPublish || (action && action !== 'status') || draft))
       return thread.send('변경 명령은 알림 원문에 답장하거나 해당 스레드에서 요청해야 합니다.');
+    if (
+      (event.operator || event.writer) &&
+      !decision.write &&
+      !decision.noPublish &&
+      !proposal &&
+      !draft &&
+      !action &&
+      !accessQuery &&
+      !skipSentry &&
+      !/\b(?:pr|ci|android|grafana|tempo)\b|안드로이드|서버|그라파나/iu.test(text)
+    ) {
+      const report = iosEvidence(text, context.card);
+      if (report) return thread.send(report);
+    }
     if (
       suggest ||
       accessQuery ||

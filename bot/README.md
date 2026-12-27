@@ -313,6 +313,10 @@ Actions 읽기 권한이 있으면 Front의 해당 커밋에서 완료된 두 �
 
 이력은 `bot/verification-records.json`에서 읽는다. 검토한 기록을 키별 한 건으로 유지하고 봇 배포 시 함께 포함한다. 시간과 대상이 일치하지 않거나 중복되면 결과를 재사용하지 않는다. API 토큰, 로그인 값, Maestro 원본, Expo 원문은 커밋하지 않는다.
 
+사용자 TestFlight 알파는 Front의 `npm run update:testflight` 경로를 사용한다. 발행할 때는 `-- --publish <현재 채널 업데이트 UUID>`를 붙인다. 발행 도구가 새 번들의 SHA와 EAS 배포 기록을 대조한 뒤 `.expo/ota/<업데이트 ID>.json`에 결과를 저장한다. Sentry의 `safori_ota`와 `ota_updates`에서 채널·런타임·업데이트 ID가 모두 맞으면 앱이 보고한 커밋을 표시한다. 검토된 Expo 커밋과 다르면 두 값을 확정하지 않는다.
+
+`이번 OTA 커밋과 iPhone 검증 결과는?`은 최근 검토한 배포와 그 배포에 연결된 기기 시험을 보여준다. `ios-login`은 같은 키·전체 커밋·업데이트 ID·런타임을 사용한다. 화면에서 통과한 경우에만 `scenarios`에 `absent`, `wrong`, `ok`를 기록한다. `sentryMatch`는 실제 앱의 커밋과 배포 기록 대조 여부다. API 단독 시험은 화면 통과 횟수에 포함하지 않는다. 새 검토 자료는 봇 이미지 갱신 후 반영된다.
+
 - iOS는 실행된 OTA ID와 런타임을 함께 대조한다. `node bot/scripts/record-ota.mjs <Front 체크아웃> <EAS 업데이트 JSON>`으로 검증한다. 배포 전에 변경을 커밋하고 Git 정보가 보존되는 환경에서 발행한다. EAS가 커밋을 제공하고 작업 트리가 깨끗했다고 명시하며 로컬에 해당 객체가 존재할 때만 연결한다. 앱 내장 번들 및 나중에 발행된 OTA 기록은 제외한다.
 - Android는 검증한 Front 커밋으로 빌드한 전용 개발 APK와 격리한 에뮬레이터를 사용한다. 알파 API 접속과 QA 계정 상태를 먼저 확인한다. Maestro 환경변수 `MAESTRO_QA_USERNAME`, `MAESTRO_QA_PASSWORD`, `MAESTRO_QA_EXPECT`를 실행별로 주입해 `maestro test bot/scripts/login-alpha.yaml --udid <전용 기기>`를 실행한다. 미등록 아이디와 잘못된 비밀번호는 각각 `reject`, 정상 로그인은 `home`이다. 두 실패 화면만으로 API 코드를 판정할 수 없으므로 API와 입력 조건을 따로 대조한다.
 - `node bot/scripts/record-login.mjs <Front 전체 SHA> <APK> <미등록 commands.json> <오입력 commands.json> <정상 commands.json>`으로 필수 화면 검증이 모두 실행됐는지 확인한다. 커밋과 APK의 출처, 실행 기기 및 계정의 대응 관계는 등록 전 직접 확인한다. 이 기록은 별도 기기 시험이며 GitHub E2E 작업을 활성화하거나 실행하지 않는다.

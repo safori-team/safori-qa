@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { iosReport } from './ios-report.js';
 
 // 검토 기록은 봇 이미지에 포함한다. Discord 메시지와 모델 출력은 증거로 등록하지 않는다.
 const records = JSON.parse(readFileSync(new URL('./verification-records.json', import.meta.url), 'utf8'));
+export const reviewedIos = (text, card) => iosReport(text, card, records);
 const digest = (values) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const front = 'safori-team/SAFORI-Front';
 const channel = 'user-testflight-alpha';
@@ -12,6 +14,8 @@ const kst = (date) =>
   new Date(Date.parse(date) + 9 * 3600000).toISOString().slice(0, 16).replace('T', ' ') + ' KST';
 function verified(rows, kind, key) {
   const matches = rows.filter((row) => row.kind === kind && row.key === key);
+  // 중복 검토 기록은 미등록과 구분해 앱 보고값으로도 대체하지 않는다.
+  if (matches.length > 1) return null;
   if (matches.length === 1) return matches[0];
 }
 
@@ -54,9 +58,20 @@ export function otaEvidence(event, card, details, rows = records) {
   const id = ota.update_id.toLowerCase();
   const record = verified(rows, 'ota', digest(['ios', channel, ota.runtime_version, id]));
   const proof = { update: id.slice(0, 8), runtime: ota.runtime_version.slice(0, 8) };
-  if (record && Date.parse(record.publishedAt) <= Date.parse(details.occurredAt)) {
-    proof.published = kst(record.publishedAt);
-    if (hex(record.commit, 40)) proof.commit = record.commit.slice(0, 8);
-  }
+  if (record === null || (record && !(Date.parse(record.publishedAt) <= Date.parse(details.occurredAt))))
+    return proof;
+  if (record) proof.published = kst(record.publishedAt);
+
+  // 사용자 정의 컨텍스트는 같은 이벤트의 Expo 식별자 세 가지가 모두 일치해야 한다.
+  const report = event.contexts.safori_ota;
+  const matches =
+    report?.channel === ota.channel &&
+    report.update_id === ota.update_id &&
+    report.runtime_version === ota.runtime_version &&
+    hex(report.git_sha, 40);
+  if (hex(record?.commit, 40)) {
+    if (matches && record.commit !== report.git_sha) proof.commitConflict = true;
+    else proof.commit = record.commit.slice(0, 8);
+  } else if (matches) proof.reportedCommit = report.git_sha.slice(0, 8);
   return proof;
 }

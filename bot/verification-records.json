@@ -15,5 +15,23 @@
       "wrong",
       "ok"
     ]
+  },
+  {
+    "kind": "ota",
+    "key": "854302614ff59ad6821c4ccc2d9fe1bad2f39caea911a3b59e07b6d298b25111",
+    "publishedAt": "2026-12-27T01:48:51.739Z",
+    "commit": "de3b1a048fea5235be8a6aed58f54703a16a8303"
+  },
+  {
+    "kind": "ios-login",
+    "key": "854302614ff59ad6821c4ccc2d9fe1bad2f39caea911a3b59e07b6d298b25111",
+    "commit": "de3b1a048fea5235be8a6aed58f54703a16a8303",
+    "updateId": "01a2b52f-b29b-77fa-99d9-aa22fd69ad52",
+    "runtimeVersion": "77f6cc645168ebead9775fa305d347584ca5d015",
+    "version": "1.0.5",
+    "build": "2",
+    "verifiedAt": "2026-12-27T01:50:14.000Z",
+    "scenarios": [],
+    "sentryMatch": true
   }
 ]

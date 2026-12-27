@@ -37,12 +37,17 @@ function requestProof(proof) {
 function deployment(proof) {
   const ota = proof?.ota;
   if (ota?.update) {
+    let commit = 'OTA의 Front 커밋은 미확인입니다. 현재 브랜치의 커밋으로 대체하지 않았습니다.';
+    if (ota.commitConflict)
+      commit = '경고 · Expo 검토 기록과 앱 보고값이 달라 실행된 Front 커밋을 확정할 수 없습니다.';
+    else if (ota.commit) commit = 'Expo에 기록된 Front 커밋 ' + ota.commit;
+    else if (ota.reportedCommit)
+      commit =
+        '앱 보고 · Front 커밋 ' + ota.reportedCommit + ' · Expo 기록에서는 이 커밋을 확인하지 못했습니다.';
     return [
       '실행 코드 · iOS OTA ' + ota.update + ' · 런타임 ' + ota.runtime,
       ota.published ? 'Expo 배포 기록과 일치 · ' + ota.published : 'Expo 배포 기록과의 일치 여부 미확인',
-      ota.commit
-        ? 'Expo에 기록된 Front 커밋 ' + ota.commit
-        : 'OTA의 Front 커밋은 미확인입니다. 현재 브랜치의 커밋으로 대체하지 않았습니다.',
+      commit,
       proof.noReleaseLink && 'Sentry 릴리스에 연결된 커밋과 배포 기록은 0건입니다.',
     ]
       .filter(Boolean)
@@ -67,7 +72,7 @@ export function wantsImpact(text) {
 export function loginAnswer(found, card, text) {
   if (
     !loginCase(found, card) ||
-    found.details.code !== '4052' ||
+    (found.details.code !== '4052' && !(found.details.code === '4053' && releaseQuestion(text))) ||
     /grafana|tempo|그라파나|알림\s*수|디스코드|5xx|트래픽|서버\s*요청\s*수|어제|오늘|주간|일주일|\d+\s*일|(?:수정|개선)\s*방향/iu.test(
       text,
     )
@@ -75,6 +80,13 @@ export function loginAnswer(found, card, text) {
     return;
   const stats = found.stats;
   const lines = [];
+  if (found.details.code === '4053') {
+    if (!found.loginProof?.ota || wantsImpact(text)) return;
+    return [
+      '최신 로그인 이벤트 · 400 / 4053 · 비밀번호 불일치',
+      deployment(found.loginProof),
+    ].join('\n');
+  }
   if (wantsImpact(text)) {
     if (/누적|전체|전부|모두|몇\s*건|\d+\s*건|건수/u.test(text))
       lines.push(
@@ -111,7 +123,7 @@ export function loginAnswer(found, card, text) {
 }
 
 export const releaseQuestion = (text) =>
-  /배포|릴리스|커밋|빌드|버전|\bota\b|런타임|업데이트\s*ID/iu.test(text);
+  /배포|릴리스|커밋|빌드|버전|\b(?:ota|sha)\b|런타임|업데이트\s*ID/iu.test(text);
 
 // 일반 수정 요청, 인용문, 제안만 요청한 경우와 자동 알림에서는 테스트를 발행하지 않는다.
 export function testDraftRequest(text) {

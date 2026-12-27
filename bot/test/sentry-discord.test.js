@@ -1492,3 +1492,20 @@ test('CI 답변 대기 중 PR 커밋이 바뀌면 이전 결과를 현재 결과
   assert.match(f.sent.at(-1), /이전 커밋/);
   assert.doesNotMatch(f.sent.at(-1), /통과/);
 });
+
+test('TestFlight 실기기 결과는 검토 자료가 있는 담당자 질문에서만 바로 답한다', async (t) => {
+  const question = '이번 OTA Git 커밋과 iPhone 실기기 로그인 결과가 뭐야?';
+  const reply = 'TestFlight 알파 검증 기록';
+  const f = fixture(t, {
+    access: { users: ['ops', 'guest'], operators: ['ops'], writers: [] },
+    iosEvidence: (text, card) =>
+      text === question && card.environment === 'user-testflight-alpha' ? reply : undefined,
+  });
+  await f.handle(testFlight(f.message(prod1)));
+  await f.handle(mention(f, '<@42> ' + question, 'ios1', 'ops'));
+  assert.equal(f.sent.at(-1), reply);
+  await f.handle(mention(f, '<@42> ' + question, 'ios2', 'guest'));
+  assert.notEqual(f.sent.at(-1), reply);
+  await f.handle(mention(f, '<@42> ' + question + ' 서버 배포도 알려줘', 'ios3', 'ops'));
+  assert.equal(f.sent.filter((line) => line === reply).length, 1);
+});
