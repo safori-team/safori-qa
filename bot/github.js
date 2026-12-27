@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { scrub } from './policy.js';
 import { loginReview } from './login-contract.js';
 import { checkEvidence } from './check-evidence.js';
+import { actionsReader } from './actions-reader.js';
+import { actionEvidence } from './action-evidence.js';
 
 const appSlug = 'safori-bot';
 const isBotDraft = (pr) =>
@@ -45,13 +47,19 @@ export function permissionSummary(installation, env) {
     return '설치 권한 미확인 · 저장소와 앱 설치 정보가 일치하지 않습니다.';
   if (installation.suspended_at) return 'GitHub App 설치가 일시 중지되어 있습니다.';
   if (!installation.permissions) return 'GitHub App 설치 권한 미확인';
-  const { contents, pull_requests, checks } = installation.permissions;
+  const { contents, pull_requests, checks, actions } = installation.permissions;
   const missing = [];
   if (contents !== 'write') missing.push('코드 쓰기');
   if (pull_requests !== 'write') missing.push('PR 쓰기');
   const draft = missing.length ? missing.join('·') + ' 부족' : '코드·PR 쓰기 승인됨';
   const ci = ['read', 'write'].includes(checks) ? 'CI 읽기 승인됨' : 'CI 읽기 부족';
-  return '설치 권한 · ' + draft + ' · ' + ci;
+  return (
+    '설치 권한 · ' +
+    draft +
+    ' · ' +
+    ci +
+    (['read', 'write'].includes(actions) ? ' · Actions 로그 읽기 승인됨' : '')
+  );
 }
 
 export async function describePermissions(git, signal) {
@@ -73,6 +81,7 @@ export async function describePermissions(git, signal) {
 // 조회마다 해당 API에 필요한 읽기 권한만 발급받는다
 export function githubPermissions(path, method) {
   if (method !== 'GET') return { contents: 'write', pull_requests: 'write' };
+  if (path.startsWith('/actions/workflows/deploy.yml/runs?')) return { actions: 'read' };
   if (path.startsWith('/pulls')) return { pull_requests: 'read' };
   if (
     path.endsWith('/check-runs?per_page=100') ||
@@ -96,7 +105,7 @@ export function allowed(path, prefixes) {
   );
 }
 
-export async function github(env, api, identify) {
+export async function github(env, api, identify, readers) {
   if (!env.TASK_REPOSITORY) return null;
   const repo = env.TASK_REPOSITORY;
   const base = env.TASK_BASE;
@@ -123,6 +132,20 @@ export async function github(env, api, identify) {
       privateKey: readFileSync(env.GITHUB_PRIVATE_KEY_FILE, 'utf8'),
     });
     identify = (signal) => authenticatedApp(auth, signal);
+    if (repo === 'safori-team/SAFORI-Front') {
+      readers = actionsReader({
+        repo,
+        getToken: async (signal) => {
+          signal.throwIfAborted();
+          const { token } = await auth({
+            type: 'installation',
+            repositoryNames: [repo.split('/')[1]],
+            permissions: { actions: 'read' },
+          });
+          return token;
+        },
+      });
+    }
     installationPermissions = async (signal) =>
       permissionSummary(await authenticatedApp(auth, signal, '/repos/' + repo + '/installation'), env);
     api = async (path, signal, method = 'GET', data) => {
@@ -148,6 +171,23 @@ export async function github(env, api, identify) {
     };
   }
   const ref = async (branch, signal) => (await api('/git/ref/heads/' + branch, signal)).object.sha;
+  async function deploymentRuns(before, signal) {
+    if (
+      repo !== 'safori-team/SAFORI-Server' ||
+      typeof before !== 'string' ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(before) ||
+      !Number.isFinite(Date.parse(before))
+    )
+      throw Error('deployment scope');
+    const params = new URLSearchParams({
+      branch: 'develop',
+      status: 'success',
+      event: 'push',
+      created: '<' + before,
+      per_page: '10',
+    });
+    return api('/actions/workflows/deploy.yml/runs?' + params, signal);
+  }
   const pull = (number, signal) => api('/pulls/' + number, signal);
   // Expo의 그룹·동적 화면 파일은 조회만 허용한다. 발행 조건은 기존 allowed로 다시 검사한다.
   function readable(path) {
@@ -402,7 +442,19 @@ export async function github(env, api, identify) {
     const count = (value) => runs.filter((r) => r.status === 'completed' && r.conclusion === value).length;
     const passed = count('success');
     const finish = async (summary) => {
-      const evidence = await checkEvidence({ api, repo, sha, runs, signal, complete: runs.length === total });
+      // 검토한 CI 파일의 Git blob만 대조한다. 임의 워크플로 본문은 출력하지 않는다.
+      const verifyDoctor = async (deadline) => {
+        const config = await api('/contents/.github/workflows/ci.yml?ref=' + sha, deadline);
+        return (
+          config?.path === '.github/workflows/ci.yml' &&
+          config.sha === 'a391a523b753638eaad27b1a7b6e886105b769b1'
+        );
+      };
+      const [annotations, details] = await Promise.all([
+        checkEvidence({ api, repo, sha, runs, signal, complete: runs.length === total }),
+        actionEvidence({ repo, sha, runs, signal, verifyDoctor, ...readers }),
+      ]);
+      const evidence = [annotations, details].filter(Boolean).join('\n');
       if (!evidence) return summary;
       // 작업의 결론과 개별 단계의 오류는 별개다.
       const headline =
@@ -448,6 +500,7 @@ export async function github(env, api, identify) {
     recentCommits,
     review,
     pullState: pull,
+    ...(repo === 'safori-team/SAFORI-Server' && { deploymentRuns }),
     publish,
     reconcile,
     checks,

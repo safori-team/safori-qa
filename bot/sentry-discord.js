@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { loginCase, loginAnswer, wantsImpact, testDraftRequest } from './sentry-login.js';
+import { loginCase, loginAnswer, wantsImpact, testDraftRequest, releaseQuestion } from './sentry-login.js';
 import { httpMinutes } from './tempo.js';
 import { monitoringScope } from './monitoring.js';
 import { evidenceText, readFailure, rejectionReport } from './sentry-query.js';
@@ -13,7 +13,7 @@ const isProd = /(?:^|[^a-z])(?:prod(?:uction)?|운영)(?:$|[^a-z])/iu;
 const isDev = /(?:^|[^a-z])(?:alpha|dev(?:elopment)?|개발)(?:$|[^a-z])/iu;
 const groupLifetime = 24 * 60 * 60 * 1000;
 const statusQuestion =
-  /\b(?:ci|e2e|expo[- ]doctor)\b|(?:pr|풀\s*리퀘스트)(?:은|는|이|가|로|에서)?\s*(?:상태|결과|어떻게|왜|링크|올렸|생성됐|생성되|진행|어디|.{0,28}(?:병합|복구|해결|고쳐졌|고친|바뀐|달라졌|수정됐|수정한|테스트만|변경한))|발행\s*상태|테스트\s*결과/iu;
+  /\b(?:ci|e2e|expo[- ]doctor|jest|maestro)\b|(?:안드로이드|에뮬레이터|android|실제로?).{0,16}로그인.{0,8}(?:테스트|검증|돌려|해봤)|(?:pr|풀\s*리퀘스트)(?:은|는|이|가|로|에서)?\s*(?:상태|결과|어떻게|왜|링크|올렸|생성됐|생성되|진행|어디|.{0,28}(?:병합|복구|해결|고쳐졌|고친|바뀐|달라졌|수정됐|수정한|테스트만|변경한))|발행\s*상태|테스트\s*결과/iu;
 
 // TestFlight 알림은 운영 채널에 오지만 앱이 연결하는 서버는 alpha다.
 function alertScope(production, card) {
@@ -432,8 +432,12 @@ export function sentryDiscord({
         const group = store.discordGroup(groupKey(environment, issue, card));
         const receipts = group?.thread === thread.id ? group.total : null;
         const { active, http, found, sentry, current } = await observe(issue, card, environment, text);
-        const direct = (event.writer || event.operator) && loginAnswer(found, card, text);
+        let direct = (event.writer || event.operator) && loginAnswer(found, card, text);
         if (direct) {
+          if (releaseQuestion(text) && drafts?.deployment) {
+            const release = await drafts.deployment(found, card);
+            if (release) direct += '\n' + release;
+          }
           await thread.send(direct.slice(0, 1950));
           const latest = store.alertChat(thread.id, actor) ?? [];
           store.saveAlertChat(

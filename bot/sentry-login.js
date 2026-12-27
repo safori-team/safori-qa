@@ -3,6 +3,7 @@ import { signInRejection, recentEvidenceText } from './sentry-query.js';
 import { planLoginTest } from './sentry-login-test.js';
 import { editFiles } from './work.js';
 import { inspectSentryPR } from './sentry-pr.js';
+import { serverRelease } from './server-release.js';
 
 const testPath = 'apps/user/__tests__/login-fail-reason.test.tsx';
 const reviewedTest = '3e545c6d6f3b0bd8cb079dda65a2854a4921a679';
@@ -34,6 +35,20 @@ function requestProof(proof) {
 }
 
 function deployment(proof) {
+  const ota = proof?.ota;
+  if (ota?.update) {
+    return [
+      '실행 코드 · iOS OTA ' + ota.update + ' · 런타임 ' + ota.runtime,
+      ota.published ? 'Expo 배포 기록과 일치 · ' + ota.published : 'Expo 배포 기록과의 일치 여부 미확인',
+      ota.commit
+        ? 'Expo에 기록된 Front 커밋 ' + ota.commit
+        : 'OTA의 Front 커밋은 미확인입니다. 현재 브랜치의 커밋으로 대체하지 않았습니다.',
+      proof.noReleaseLink && 'Sentry 릴리스에 연결된 커밋과 배포 기록은 0건입니다.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (ota?.embedded) return '앱에 내장된 번들이 실행됐습니다. 당시 Front 커밋은 미확인입니다.';
   return proof?.noReleaseLink
     ? 'Sentry 릴리스에 연결된 커밋과 배포 기록이 모두 0건입니다. 당시 배포본과 현재 소스의 일치 여부는 미확인입니다.'
     : '당시 배포본과 현재 소스가 같은지는 확인하지 못했습니다.';
@@ -82,7 +97,7 @@ export function loginAnswer(found, card, text) {
     );
   if (cause || /누락|필드|요청\s*(?:값|형식|항목|주소|본문)|파라미터|알파\s*서버|baseurl/iu.test(text))
     lines.push(requestProof(found.loginProof));
-  if (/배포|릴리스|커밋|빌드|버전/u.test(text)) {
+  if (releaseQuestion(text)) {
     const d = found.details;
     lines.push(
       [d.version && '앱 ' + d.version, d.build && '빌드 ' + d.build, deployment(found.loginProof)]
@@ -94,6 +109,9 @@ export function loginAnswer(found, card, text) {
     lines.push(reproduce);
   if (lines.length) return lines.join('\n');
 }
+
+export const releaseQuestion = (text) =>
+  /배포|릴리스|커밋|빌드|버전|\bota\b|런타임|업데이트\s*ID/iu.test(text);
 
 // 일반 수정 요청, 인용문, 제안만 요청한 경우와 자동 알림에서는 테스트를 발행하지 않는다.
 export function testDraftRequest(text) {
@@ -184,6 +202,7 @@ export async function investigateLogin({
   ]);
   signal.throwIfAborted();
   const app = front?.snapshot.login;
+  const deployed = await serverRelease({ git: server?.git, found, card, signal });
   const existing =
     previous &&
     (await inspectSentryPR({
@@ -273,6 +292,7 @@ export async function investigateLogin({
       shaText(server?.snapshot.sha) +
       '\n' +
       deployment(found.loginProof),
+    deployed || false,
     changeInfo.length
       ? '관련 파일 마지막 변경 · ' + changeInfo.join(' · ')
       : '관련 파일 변경 이력은 확인하지 못했습니다.',

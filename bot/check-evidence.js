@@ -125,9 +125,7 @@ export async function checkEvidence({ api, repo, sha, runs, signal, complete }) 
         '건',
     );
   if (passedWithFailure)
-    lines.push(
-      '통과한 작업에 실패 주석이 있습니다. Checks만으로는 실패 단계를 특정할 수 없습니다. 작업 로그에서 실패한 명령과 필수 검사 여부를 확인하세요.',
-    );
+    lines.push('통과한 작업에 실패 주석이 있습니다. 작업 성공만으로 모든 단계가 통과했다고 볼 수 없습니다.');
   if (partial) lines.push('일부 주석 미확인 · 확인된 건수만 집계');
   if (repo.toLowerCase() === 'safori-team/safori-front') lines.push(android(jobs, complete));
   const labels = ['실패 주석', '실패 작업', '경고 주석'];

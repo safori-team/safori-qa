@@ -286,6 +286,7 @@ export function registry(env, models, load = discover) {
       repo: git.repo,
       base: git.base,
       prefixes: [...git.prefixes],
+      ...(git.deploymentRuns && { deploymentRuns: git.deploymentRuns }),
       async snapshot(_task, signal) {
         const current = await git.snapshot({}, signal);
         const view = {

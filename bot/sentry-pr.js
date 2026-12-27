@@ -1,3 +1,4 @@
+import { androidReport } from './verification.js';
 const validSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/u.test(value);
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 
@@ -71,5 +72,7 @@ export async function inspectSentryPR({ git, pr, repo, signal, testOnly }) {
     lines.push(
       '봇은 로그인 400·4052 안내와 계정 정보 비노출을 검증하는 회귀 테스트만 추가했습니다. 인증 동작은 수정하지 않았으며 장애 복구 여부는 미확인입니다.',
     );
+  const android = current && testOnly && androidReport(repo, sha);
+  if (android) lines.push(android);
   return { text: lines.join('\n'), current, sha };
 }

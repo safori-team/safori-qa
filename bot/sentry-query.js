@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventDetails, loginEvidence } from './sentry-details.js';
+import { otaEvidence } from './verification.js';
 
 const readFailures = {
   'sentry auth': 'Sentry 토큰 인증에 실패했습니다 (401).',
@@ -265,6 +266,10 @@ export async function sentryEvidence(
   const result = { repo: routes[slug], ...eventDetails(event, tags, card), ...stats(group) };
   const loginProof = loginEvidence(event, result.details);
   if (loginProof) result.loginProof = loginProof;
+  if (result.repo === 'safori-team/SAFORI-Front' && signInRejection(result.details)) {
+    const ota = otaEvidence(event, card, result.details);
+    if (ota) result.loginProof = { ...loginProof, ota };
+  }
   if (recent === true) {
     result.stats ??= {};
     const windowAt = (until) =>

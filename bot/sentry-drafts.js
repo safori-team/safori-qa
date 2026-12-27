@@ -6,8 +6,16 @@ import { editFiles } from './work.js';
 import { sentryEvidence, readFailure, evidenceText, rejectionReport } from './sentry-query.js';
 export { sentryEvidence } from './sentry-query.js';
 import { checkStatus, checksEnabled, requestCheckReport, currentPR, withCommit } from './sentry-report.js';
-import { investigateLogin, loginCase, testDraftRequest, loginAnswer, wantsImpact } from './sentry-login.js';
+import {
+  investigateLogin,
+  loginCase,
+  testDraftRequest,
+  loginAnswer,
+  wantsImpact,
+  releaseQuestion,
+} from './sentry-login.js';
 import { command, scrub } from './policy.js';
+import { serverRelease } from './server-release.js';
 
 const testPath = /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:spec|test)\.|Test\.java$/;
 const changeRequest = [
@@ -127,6 +135,7 @@ function reader(git, signal) {
     snapshot: (...args) => readAgain(() => git.snapshot(...args), signal),
     files: (...args) => readAgain(() => git.files(...args), signal),
     recentCommits: git.recentCommits?.bind(git),
+    deploymentRuns: git.deploymentRuns?.bind(git),
   };
 }
 
@@ -332,25 +341,32 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
         try {
           const signal = AbortSignal.timeout(18000);
           const git = await readAgain(() => target(saved.repo), signal);
-          const impact =
+          const impact = wantsImpact(event.text);
+          const release = releaseQuestion(event.text);
+          const recheck =
             !event.skipSentry &&
             saved.sentry.testOnly &&
             (event.writer || event.operator) &&
-            wantsImpact(event.text);
+            (impact || release);
           [result, incident] = await Promise.all([
             subscribe
               ? undefined
               : readAgain(() => checkStatus(git, saved.pr.sha, signal), signal).catch((error) =>
                   failure(error, 'CI 조회'),
                 ),
-            impact
+            recheck
               ? lookup(issue, card, AbortSignal.timeout(12000), {
-                  recent: true,
+                  recent: impact,
                   incidentWindow: true,
                   matchEvents: true,
                 })
-                  .then(
-                    (found) => loginAnswer(found, card, event.text) || '해당 로그인 오류의 재발 여부 미확인',
+                  .then(async (found) =>
+                    [
+                      loginAnswer(found, card, event.text) || '해당 로그인 오류의 재발 여부 미확인',
+                      release && (await deployment(found, card)),
+                    ]
+                      .filter(Boolean)
+                      .join('\n'),
                   )
                   .catch(readFailure)
               : undefined,
@@ -982,5 +998,15 @@ export function createSentryDrafts({ env, store, repositories, models, evidence 
       if (running.get(id) === job) running.delete(id);
     }
   }
-  return { run, lookup, target, signature };
+  async function deployment(found, card) {
+    const signal = AbortSignal.timeout(6500);
+    if (!loginCase(found, card) || card.environment !== 'user-testflight-alpha') return '';
+    try {
+      const git = await related(found.repo, signal);
+      return await serverRelease({ git, found, card, signal });
+    } catch {
+      return '알파 서버 배포 기록을 조회하지 못했습니다.';
+    }
+  }
+  return { run, lookup, target, signature, deployment };
 }
