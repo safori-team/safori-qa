@@ -417,3 +417,18 @@ test('마지막 발생 전 10분의 경계와 중복 이벤트를 제외하고 O
   assert.equal(result.triage.fatal, true);
   assert.equal(result.triage.publishedAt, '2026-12-23T22:49:00.000Z');
 });
+
+test('동일 ID의 목록에서 소수 초가 잘려도 마지막 발생 전 10분을 집계한다', async (t) => {
+  const latest = event(1, 15, { dateCreated: '2026-12-23T22:50:00.766000Z' });
+  const f = fixture(t, [event(1, 15), event(2, 16), event(3, 17), event(4, 18), event(5, 25)], { latest });
+  const { stats } = await f.read({ recent: true });
+  assert.equal(stats.recent.tenMinuteCount, 4);
+  assert.equal(stats.recent.partial, false);
+});
+
+test('ID가 같아도 초 단위 시각이 다르면 10분 집계를 보류한다', async (t) => {
+  const f = fixture(t, [event(1, 16)]);
+  const { stats } = await f.read({ recent: true });
+  assert.equal(stats.recent.tenMinuteCount, undefined);
+  assert.equal(stats.recent.partial, true);
+});

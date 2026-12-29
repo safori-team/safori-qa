@@ -197,7 +197,10 @@ async function recentStats(url, token, signal, matches, latest, until, target) {
       else missingVersions++;
     }
     const last = Date.parse(latest.dateCreated);
-    if (last >= since && last < until && !ids.has(eventId(latest))) partial = true;
+    // Sentry 상세에는 소수 초가 있지만 같은 ID의 목록 시각은 초 단위로 잘릴 수 있다.
+    const listed = ids.get(eventId(latest));
+    const aligned = listed === last || listed === Math.floor(last / 1000) * 1000;
+    if (last >= since && last < until && !aligned) partial = true;
     if (!ids.size && partial) throw new Error('evidence');
     const extra = {};
     if (target && ids.size) {
@@ -211,7 +214,7 @@ async function recentStats(url, token, signal, matches, latest, until, target) {
       ...extra,
       count: ids.size,
       hourCount,
-      ...(ids.get(eventId(latest)) === last &&
+      ...(aligned &&
         last - 600000 >= since && {
           tenMinuteCount: [...ids.values()].filter((t) => t > last - 600000 && t <= last).length,
         }),
