@@ -29,6 +29,7 @@ test('Expo에 기록된 업데이트와 런타임, 시각이 맞을 때만 등�
     update: '12345678',
     runtime: 'bbbbbbbb',
     published: '2025-12-22 19:17 KST',
+    publishedAt: update.publishedAt,
     commit: 'aaaaaaaa',
   });
   for (const records of [[], [update, update], [{ ...update, publishedAt: '2025-12-23T00:00:00Z' }]])

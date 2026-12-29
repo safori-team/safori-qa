@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { dailyReport, explainTriage, triageNote } from './triage.js';
 import { reviewedIos } from './verification.js';
 import { loginCase, loginAnswer, wantsImpact, testDraftRequest, releaseQuestion } from './sentry-login.js';
 import { httpMinutes } from './tempo.js';
@@ -110,6 +111,9 @@ export function sentryCard(message, config) {
     production,
     environment: labels[0] ?? (production ? 'production' : null),
     error,
+    ...(fields.some((f) => /^level$/i.test(f.name?.trim()) && /^fatal$/i.test(f.value?.trim())) && {
+      fatal: true,
+    }),
     status,
     network,
     timeout,
@@ -329,6 +333,16 @@ export function sentryDiscord({
       received ??
       inbound(message, { users: [], writers: [], operators: [], ...access, guild: config.guild, channel });
     if (!event || (!received && store.seen('discord:' + event.id))) return;
+    if (
+      /^(?:sentry\s*)?(?:일일\s*(?:보고서?|요약)|오늘의?\s*알림\s*요약)(?:\s*(?:보여줘|알려줘|해줘))?[.!?]*$/iu.test(
+        event.text,
+      )
+    ) {
+      if (!event.writer && !event.operator)
+        return message.reply('이 채널의 일일 보고는 담당자만 조회할 수 있습니다.');
+      if (inside && (!store.hasAlert(thread.id) || store.alertChat(thread.id)?.channel !== channel)) return;
+      return message.reply(dailyReport(store, channel));
+    }
     if (!inside) return inChannel(message, event);
     if (!store.hasAlert(thread.id)) return;
     let context = store.alertChat(thread.id);
@@ -358,6 +372,19 @@ export function sentryDiscord({
     const { text, actor } = event;
     if (!text) return thread.send('이 알림에 대해 궁금한 내용을 멘션과 함께 적어 주세요.');
     if (text !== scrub(text)) return thread.send('민감한 정보를 지운 뒤 다시 질문해 주세요.');
+    if (/^(?:이\s*)?(?:알림|이슈|오류)\s*분류(?:해줘|해 줘| 결과)?[.!?]*$/u.test(text)) {
+      if (!event.writer && !event.operator) return thread.send('알림 분류는 담당자만 조회할 수 있습니다.');
+      try {
+        const found = await readEvent(context.issue, context.card, AbortSignal.timeout(12000), {
+          recent: true,
+          incidentWindow: true,
+        });
+        if (found?.details) return thread.send(explainTriage(context.card, found));
+      } catch (error) {
+        return thread.send('분류 보류 · ' + readFailure(error));
+      }
+      return thread.send('Sentry에서 이 이슈의 최근 표본을 확인하지 못해 분류를 보류했습니다.');
+    }
     const decision = intent(text);
     const action = command(text);
     const { excluded } = monitoringScope(text);
@@ -644,6 +671,49 @@ export function sentryDiscord({
     return thread;
   }
 
+  // 보조 분류가 실패해도 기존 알림과 분석은 계속한다.
+  function track(receipt, found, repeat = false) {
+    try {
+      if (found && !store.triage.has(receipt.id)) return;
+      return store.triage.record(receipt, found, repeat);
+    } catch {
+      console.error('Sentry triage unavailable');
+    }
+  }
+  const refreshing = new Map();
+  async function refresh(receipt, group, client) {
+    const key = group.thread;
+    const context = store.alertChat(key);
+    if (!context?.startedAt || context.failed || context.legacyReview || checking.has(key)) return;
+    const now = Date.now();
+    for (const [k, at] of refreshing) if (now - at >= 60000) refreshing.delete(k);
+    if (!readEvent || refreshing.has(key) || refreshing.size >= 30 || group.channel !== receipt.channel)
+      return;
+    refreshing.set(key, now);
+    try {
+      const found = await readEvent(receipt.issue, receipt.card, AbortSignal.timeout(7000), { recent: true });
+      if (!found?.details) return;
+      const note = triageNote(track(receipt, found, true));
+      if (!note || !store.isCurrentGroup(key, receipt.channel)) return;
+      const thread = await client.channels.fetch(key);
+      if (
+        thread?.guildId === config.guild &&
+        thread.parentId === group.channel &&
+        thread.id === key &&
+        thread.type === 11 &&
+        !thread.archived &&
+        !thread.locked &&
+        group.receipt
+      )
+        await thread.messages.edit(
+          group.receipt,
+          '같은 이슈의 알림을 ' + store.discordGroup(group.key).total + '건 받았습니다.\n' + note,
+        );
+    } catch {
+      console.error('Sentry repeat triage unavailable');
+    }
+  }
+
   async function handle(message) {
     if (!message.author?.bot) return followUp(message);
     const parsed = sentryCard(message, config);
@@ -655,6 +725,7 @@ export function sentryDiscord({
     const event = 'sentry-discord:' + message.id;
     if (store.seen(event)) return;
     // 동시 수신에도 첫 스레드가 확정될 때까지만 같은 이슈의 처리를 직렬화한다.
+    const receipt = { id: message.id, issue, channel: message.channelId, card, received: Date.now() };
     const previous = opening.get(key) ?? Promise.resolve();
     const pending = previous
       .catch(() => {})
@@ -671,9 +742,15 @@ export function sentryDiscord({
     }
     if (!thread) {
       const group = store.discordGroup(key);
-      if (group) await recheck(message.client, group.thread, false);
+      track(receipt, undefined, true);
+      if (group)
+        await Promise.all([
+          recheck(message.client, group.thread, false),
+          refresh(receipt, group, message.client),
+        ]);
       return;
     }
+    track(receipt);
     return analyze(thread, issue, card, environment);
   }
 
@@ -792,14 +869,30 @@ export function sentryDiscord({
       const { active, http, sentry } = observed;
       found = observed.found;
       Object.assign(card, observed.current);
+      const note = !original.startedAt
+        ? ''
+        : triageNote(
+            track(
+              {
+                id: thread.id,
+                channel: thread.parentId,
+                card,
+                issue,
+                received: original.startedAt ?? Date.now(),
+              },
+              found,
+            ),
+          );
       const context = { ...card, active, http, sentry, stats: found?.stats };
-      const detail = (sentry + '\n' + active + '\n' + http).slice(0, 1850);
+      const detail = ((note ? note + '\n' : '') + sentry + '\n' + active + '\n' + http).slice(0, 1850);
       let result;
       const rejection = rejectionReport(found?.details);
       const loginReport = drafts && !original.readOnly && !original.legacyReview && loginCase(found, card);
       if (loginReport) {
         result = rejection;
-        await thread.send([active, http].filter(Boolean).join('\n').slice(0, 1850) || '서버 지표 미확인');
+        await thread.send(
+          [note, active, http].filter(Boolean).join('\n').slice(0, 1850) || '서버 지표 미확인',
+        );
       } else if (rejection) {
         result = '분석 완료\n' + rejection;
         await thread.send(detail);
@@ -823,6 +916,11 @@ export function sentryDiscord({
             'login과 mismatch가 모두 true일 때만 비밀번호 불일치로 판단한다. 상태만으로 경로나 오류 코드를 추측하지 않는다.',
             '저장소, 계정, 사용자, 원본 로그, 개별 요청에 접근하거나 변경했다고 말하지 않는다. 자격 증명, 링크, 스택의 파일명은 쓰지 않는다.',
           ].join('\n');
+          try {
+            store.triage.model(thread.id);
+          } catch {
+            console.error('Sentry model count unavailable');
+          }
           const answer = await models.execute(models.select(), prompt, context, AbortSignal.timeout(125000));
           if (!answer?.trim()) throw new Error('empty analysis');
           result = '분석 완료\n' + scrub(answer.trim()).slice(0, 1650);

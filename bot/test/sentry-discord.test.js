@@ -1509,3 +1509,38 @@ test('TestFlight 실기기 결과는 검토 자료가 있는 담당자 질문에
   await f.handle(mention(f, '<@42> ' + question + ' 서버 배포도 알려줘', 'ios3', 'ops'));
   assert.equal(f.sent.filter((line) => line === reply).length, 1);
 });
+
+test('같은 HTTP 400의 원인 변경을 표시하고 담당자 요청에만 보고한다', async (t) => {
+  let code = '4052';
+  const f = fixture(t, {
+    access: { users: ['ops', 'u'], operators: ['ops'], writers: [] },
+    readEvent: async () => ({
+      details: { method: 'POST', path: '/auth/sign-in', status: '400', code },
+      stats: {
+        recent: {
+          tenMinuteCount: 2,
+          partial: false,
+          end: new Date().toISOString(),
+          count: 2,
+          hourCount: 2,
+          versions: [],
+        },
+      },
+    }),
+  });
+  await f.handle(f.message());
+  code = '4053';
+  await f.handle(f.message(c1, '10000000000000005'));
+  assert.equal(f.starts.length, 1);
+  assert.match(f.edits.at(-1)[1], /우선 확인.*4053/);
+  assert.equal(f.data.length, 0);
+  const ask = async (text, id, actor = 'ops') =>
+    f.handle({ ...mention(f, '<@42> ' + text, id, actor), reply: async (value) => f.sent.push(value) });
+  await ask('이 알림 분류해줘', 'class');
+  assert.match(f.sent.at(-1), /4053 · 로그인 비밀번호 불일치/);
+  await ask('일일 보고', 'deny', 'u');
+  assert.match(f.sent.at(-1), /담당자/);
+  await ask('일일 보고', 'report');
+  assert.match(f.sent.at(-1), /Discord 수신 2건/);
+  assert.match(f.sent.at(-1), /우선 확인 1건/);
+});

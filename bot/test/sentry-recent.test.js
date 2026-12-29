@@ -86,6 +86,7 @@ test('기존 조회는 추가 요청 없이 동작하고 최근 통계는 같은
     end: '2026-12-23T23:05:00.000Z',
     count: 4,
     hourCount: 2,
+    tenMinuteCount: 1,
     userCount: 2,
     missingUsers: 1,
     partial: false,
@@ -395,4 +396,24 @@ test('상세 조회 오류와 본문 크기 초과는 재시도 없이 오류를
     assert.match(recentEvidenceText(stats), /일치 건수 조회 실패/);
     assert.doesNotMatch(JSON.stringify(stats) + recentEvidenceText(stats), /private|일치 0건/);
   }
+});
+
+test('마지막 발생 전 10분의 경계와 중복 이벤트를 제외하고 OTA와 심각도를 확인한다', async (t) => {
+  const latest = event(1, 15, {
+    level: 'fatal',
+    contexts: {
+      api: { method: 'POST', url: '/auth/sign-in', status: 400, responseCode: 4052 },
+      ota_updates: {
+        channel: environment,
+        is_embedded_launch: false,
+        update_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        created_at: '2026-12-23T22:49:00Z',
+      },
+    },
+  });
+  const f = fixture(t, [latest, event(2, 24), event(2, 24), event(3, 25)], { latest });
+  const result = await f.read({ recent: true });
+  assert.equal(result.stats.recent.tenMinuteCount, 2);
+  assert.equal(result.triage.fatal, true);
+  assert.equal(result.triage.publishedAt, '2026-12-23T22:49:00.000Z');
 });

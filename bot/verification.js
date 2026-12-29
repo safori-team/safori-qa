@@ -60,7 +60,10 @@ export function otaEvidence(event, card, details, rows = records) {
   const proof = { update: id.slice(0, 8), runtime: ota.runtime_version.slice(0, 8) };
   if (record === null || (record && !(Date.parse(record.publishedAt) <= Date.parse(details.occurredAt))))
     return proof;
-  if (record) proof.published = kst(record.publishedAt);
+  if (record) {
+    proof.published = kst(record.publishedAt);
+    proof.publishedAt = record.publishedAt;
+  }
 
   // 사용자 정의 컨텍스트는 같은 이벤트의 Expo 식별자 세 가지가 모두 일치해야 한다.
   const report = event.contexts.safori_ota;

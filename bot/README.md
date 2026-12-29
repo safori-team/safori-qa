@@ -465,3 +465,25 @@ SSM 문서에 이미지 다이제스트와 `CurrentContainer=safori-ai`를 전�
 
 - `CLOUDFLARE_CHECK_HOSTS`에 공개 호스트명만 쉼표로 구분해 최대 5개 등록한다. [Cloudflare DNS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)의 A 레코드 응답과 HTTPS 루트의 HEAD 상태 코드, CF-Ray 헤더 유무를 확인한다. 리디렉션은 따라가지 않는다. 루트에 페이지가 없는 서비스는 정상이어도 404를 반환할 수 있다.
 - [터널 상태 조회](https://developers.cloudflare.com/api/resources/zero_trust/subresources/tunnels/subresources/cloudflared/methods/get/)가 필요하면 대상 계정의 Cloudflare Tunnel Read 권한만 부여한 API 토큰을 `CLOUDFLARE_TUNNEL_READ_TOKEN`에 저장하고 `CLOUDFLARE_ACCOUNT_ID`와 `CLOUDFLARE_TUNNEL_ID`를 지정한다. 커넥터 실행 토큰이나 개인 CLI 로그인은 사용하지 않는다. Discord에는 요약 상태만 보낸다.
+
+### Sentry 알림 분류와 일일 보고
+
+[Zero-Noise Sentry Agent의 실험 브랜치](https://github.com/jpark0506/zero-noise-sentry-agent/blob/feat/decision-triage/TRIAGE-PREVIEW.md)를 참고했다. 분류 결과는 설명과 통계에만 사용한다. 기존 알림, 모델 호출, PR 발행 조건은 유지한다.
+
+```mermaid
+flowchart LR
+  A[Discord 수신] --> B[발신자와 환경 확인]
+  B --> C[기존 스레드 처리]
+  C --> D[Sentry 최근 표본과 발생 건수]
+  D --> E[기능과 우선순위 분류]
+  E --> F[SQLite에 30일 보관]
+  F --> G[담당자가 일일 보고를 요청하면 채널별 집계]
+  D --> H[기존 분석 및 PR 검토]
+```
+
+- 담당자가 알림 스레드에서 `@SAFORI AI 이 알림 분류해줘`를 보내면 같은 이슈와 환경의 최신 표본을 조회한다. 과거 알림 원문과 최신 표본은 다를 수 있다.
+- 담당자가 등록된 채널이나 알림 스레드에서 `@SAFORI AI 일일 보고`를 보내면 해당 채널에서 직전 24시간 동안 받은 Discord 알림과 초기 모델 요청 횟수를 보여 준다. 정기 발송은 없다. 조회는 수신 건수에 포함하지 않는다.
+- 치명적 오류, 5xx, 429, OTA 배포 후 5분 이내 발생, 최근 표본 기준 10분간 6건 이상, 긴급 연락, 계정 제한, 오류 코드나 배포본 변경 등을 우선 확인한다. 429만으로 공격을 판정하지 않는다.
+- 반복 알림의 추가 조회는 스레드당 1분에 한 번, 전체 1분에 최대 30개 스레드로 제한한다. 재조회하지 못하면 같은 원인이라고 단정하지 않는다.
+- 분류 표에는 수신 식별자, 채널, 이슈, 환경, 시각, 분류, 근거의 해시, 초기 모델 요청 수만 남긴다. 경로와 응답 원문은 저장하지 않는다.
+- `node bot/scripts/triage-preview.mjs < events.json`으로 한 이슈와 환경의 Sentry 상세 이벤트 배열을 로컬에서 재생한다. 페이지 누락 여부를 알 수 없어 부분 표본으로 취급한다. 실제 Discord 수신 횟수나 절감액을 추산하지 않는다.

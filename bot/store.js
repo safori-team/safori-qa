@@ -1,3 +1,4 @@
+import { triageStore } from './triage.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -89,6 +90,7 @@ export function openStore(path) {
   `);
   recoverInterrupted(db, Date.now());
   return {
+    triage: triageStore(db),
     seen: (id) => !db.prepare('INSERT OR IGNORE INTO events VALUES (?,?)').run(id, Date.now()).changes,
     get: (thread) =>
       JSON.parse(db.prepare('SELECT body FROM tasks WHERE thread=?').get(thread)?.body ?? 'null'),
@@ -200,6 +202,7 @@ export function openStore(path) {
       const cutoff = Date.now() - 30 * 86400000;
       for (const [table, time] of [
         ['events', 'received'],
+        ['alert_triage', 'received'],
         ['decisions', 'created'],
         ['discord_alert_groups', 'updated'],
         ['alert_chats', 'updated'],

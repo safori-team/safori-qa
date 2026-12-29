@@ -358,7 +358,9 @@ test('운영자 단독 권한, 멘션 누락, 타인 멘션, 채널 추정, 다�
     channelPost,
   ])
     await f.ask(command, patch);
+  assert.equal(f.events.length, 1);
   await f.alert(repeated);
+  assert.deepEqual(f.events[1], ['123', 'user-testflight-alpha', true]);
   await f.ask(command, {
     ...channelPost,
     reference: { messageId: repeated, channelId: channel },
@@ -366,7 +368,7 @@ test('운영자 단독 권한, 멘션 누락, 타인 멘션, 채널 추정, 다�
   });
   assert.match(f.sent.at(-1), /변경 명령/);
   assert.equal(f.writes.length, 0);
-  assert.equal(f.events.length, 1);
+  assert.equal(f.events.length, 2);
   await f.ask(command, { ...channelPost, reference: { messageId: origin, channelId: channel } });
   assert.equal(f.writes.filter((x) => x.url === '/pulls').length, 1);
 });

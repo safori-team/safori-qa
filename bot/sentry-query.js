@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventDetails, loginEvidence } from './sentry-details.js';
 import { otaEvidence } from './verification.js';
@@ -210,6 +211,10 @@ async function recentStats(url, token, signal, matches, latest, until, target) {
       ...extra,
       count: ids.size,
       hourCount,
+      ...(ids.get(eventId(latest)) === last &&
+        last - 600000 >= since && {
+          tenMinuteCount: [...ids.values()].filter((t) => t > last - 600000 && t <= last).length,
+        }),
       userCount: users.size || null,
       missingUsers,
       versions: Array.from(versions, ([version, count]) => ({ version, count })).sort(
@@ -264,6 +269,7 @@ export async function sentryEvidence(
   if (String(project) !== String(group.project.id)) throw new Error('evidence');
   const tags = Object.fromEntries(event.tags.filter(Boolean).map(({ key, value }) => [key, value]));
   const result = { repo: routes[slug], ...eventDetails(event, tags, card), ...stats(group) };
+  Object.assign(result, triageMetadata(event, tags, card));
   const loginProof = loginEvidence(event, result.details);
   if (loginProof) result.loginProof = loginProof;
   if (result.repo === 'safori-team/SAFORI-Front' && signInRejection(result.details)) {
@@ -426,4 +432,25 @@ export function evidenceText(found) {
   ].filter(Boolean);
   if (missing.length) lines.push('이벤트에서 미확인 · ' + missing.join(', '));
   return lines.join('\n');
+}
+
+export function triageMetadata(event, tags, card) {
+  const result = {};
+  const otaContext = event.contexts?.ota_updates;
+  if (event.level === 'fatal' || tags.level === 'fatal') result.triage = { fatal: true };
+  if (
+    otaContext?.channel === card.environment &&
+    otaContext.is_embedded_launch === false &&
+    !otaContext.is_emergency_launch &&
+    typeof otaContext.update_id === 'string' &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(otaContext.update_id)
+  ) {
+    const published = eventTime({ dateCreated: otaContext.created_at });
+    result.triage = {
+      ...result.triage,
+      update: createHash('sha256').update(otaContext.update_id.toLowerCase()).digest('hex'),
+      ...(Number.isFinite(published) && { publishedAt: new Date(published).toISOString() }),
+    };
+  }
+  return result;
 }
