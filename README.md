@@ -11,6 +11,17 @@ Safori 안드로이드 앱의 실제 사용 흐름을 자동으로 확인하는 
 
 > **현재 상태:** 초기 구축 단계입니다. 아래 [처음 설정하기](#처음-설정하기)가 끝나야 실제로 동작하고, 에뮬레이터 실행은 아직 실제 앱으로 검증하지 않았습니다.
 
+## Discord 작업 봇
+
+[설정과 실행 방법](bot/README.md) · [구현 이슈 #14](https://github.com/safori-team/safori-qa/issues/14)
+
+지정한 채널과 스레드에서 멤버 누구나 Discord 봇을 직접 멘션해 질문하고 Grafana와 Sentry 요약을 확인할 수 있습니다
+예를 들어 `최근 24시간 실제 HTTP 오류 확인해 줘`라고 요청하면 Grafana Tempo에 수집된 서버 요청의 상태 코드별 건수와 5xx 비율을 보여 줍니다
+등록한 사용자는 모니터링 결과와 저장소 코드를 함께 분석할 수 있습니다
+변경 권한과 격리 검증, 발행 설정을 모두 충족하면 `safori-bot`이 검토용 Draft PR을 생성하거나 갱신합니다
+자동 장애 수정과 Draft PR 발행은 기본적으로 꺼져 있습니다
+봇은 QA 콘솔과 별도로 실행합니다
+
 ## 콘솔 사용법
 
 ### 시나리오 등록하기
@@ -91,7 +102,7 @@ flowchart LR
   G -->|검증됨 실패| I[GitHub Issues]
 ```
 
-상시 켜진 인스턴스가 없습니다. Lambda는 요청이 있을 때만 돌고, 실행은 public 레포의 GitHub Actions 표준 러너에서 합니다. AWS 리소스는 SAFORI-Server의 `infra/shared/qa.tf`에 있습니다.
+QA 콘솔에는 상시 켜진 인스턴스가 없습니다. Lambda는 요청이 있을 때만 돌고, 실행은 public 레포의 GitHub Actions 표준 러너에서 합니다. AWS 리소스는 SAFORI-Server의 `infra/shared/qa.tf`에 있습니다.
 
 | 경로 | 역할 |
 |---|---|

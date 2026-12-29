@@ -1,0 +1,15 @@
+// 합성 예시. 화면·API는 테스트 하네스에서 주입한다고 가정한다.
+const CREDENTIALS_MESSAGE = "입력 확인";
+const NETWORK_MESSAGE = "연결 없음";
+const UNAVAILABLE_MESSAGE = "점검 중";
+function failLogin(error: AxiosError) { harness.reject(error); }
+function axiosErrorWithStatus(status: number) { return harness.makeError(status); }
+
+describe("예시", () => {
+  it("400·401 인증 안내", () => {
+    const view = render(<LoginScreen />);
+    failLogin(axiosErrorWithStatus(401));
+    expect(view.getByText(CREDENTIALS_MESSAGE)).toBeTruthy();
+    expect(view.queryByText(NETWORK_MESSAGE)).toBeNull();
+  });
+});
